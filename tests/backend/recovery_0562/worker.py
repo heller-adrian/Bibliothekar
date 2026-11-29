@@ -15,13 +15,20 @@ for key,value in {
 
 # Existing fixture locations become environment values before app import.
 # No project configuration or recovery function is replaced for startup.
+fixture_kind = boundary if action == 'seed' else None
 if (case/'case.json').exists():
     locations=json.loads((case/'case.json').read_text())
+    fixture_kind = locations['kind']
     database_parent=Path(locations['db']).parent
     os.environ['KAMERA_DATABASE_DIR']=str(database_parent)
     os.environ['KAMERA_WORKSPACE']=locations['workspace']
     os.environ['KAMERA_REGISTRY_DATABASE']=str(locations.get('registry',database_parent/'registry.sqlite3'))
     os.environ['KAMERA_CONFIG']=str(locations.get('config',database_parent/'settings.json'))
+
+# These fixtures queue approved SD imports. Use the enabled profile for
+# execution and every restart, while keeping the simulated source in scratch.
+if fixture_kind in {'import', 'multi', 'claims'}:
+    os.environ['KAMERA_SOURCE_HELPER_ENABLED'] = 'true'
 
 from app import main
 from app.database import initialize_database,database_connection,create_job,claim_next_job,get_job
