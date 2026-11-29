@@ -119,15 +119,18 @@ def test_identical_card_and_remount_keep_consistent_counts(tmp_path,monkeypatch)
     assert s['source_device_id']=='OTHER-HELPER-ID'
 
 
-def setup_live_import(fixture,monkeypatch):
+def setup_live_import(fixture,monkeypatch,*,source_root='removable'):
     import subprocess
     from app.library_context import resolve_library_context
     case,ws,reg,dbs,ev=fixture
     (case/'settings.json').write_text(json.dumps({'storage':{'safety_reserve_gib':0,'processing_buffer_percent':0}}))
-    root=case/'removable';card=root/'CARD';card.mkdir(parents=True);p=card/'A.JPG';Image.new('RGB',(8,8),'green').save(p)
+    root=case/source_root;card=root/'CARD';card.mkdir(parents=True);p=card/'A.JPG';Image.new('RGB',(8,8),'green').save(p)
     subprocess.run(['exiftool','-overwrite_original','-DateTimeOriginal=2026:07:22 10:14:04',str(p)],check=True,capture_output=True)
-    monkeypatch.setattr(main, "SOURCE_HELPER_ENABLED", True)
-    monkeypatch.setattr(main,'REMOVABLE_ROOT',root);monkeypatch.setattr(main,'LOG_PATH',case/'logs')
+    monkeypatch.setattr(main, 'SOURCE_HELPER_ENABLED', source_root == 'removable')
+    monkeypatch.setattr(main, 'REMOVABLE_ROOT', case/'removable')
+    if source_root == 'saved':
+        monkeypatch.setattr(main, 'IMPORT_ROOT', root)
+    monkeypatch.setattr(main,'LOG_PATH',case/'logs')
     return case,ws,reg,dbs,p,resolve_library_context(reg,'main')
 
 

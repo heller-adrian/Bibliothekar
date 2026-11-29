@@ -271,8 +271,14 @@ def test_folder_actual_sigkill_atomic_handoff_and_three_restarts(fixture,monkeyp
     import subprocess,sys
     from app.storage_config import storage_paths
     from tests.backend import test_rc4_sd_recheck as original
-    data=setup_live_import(fixture,monkeypatch);queue_and_run(data[3][0],data[5])
-    monkeypatch.setattr(main,'IMPORT_ROOT',data[4].parent.parent)
+    case,ws,reg,dbs,source,context=setup_live_import(fixture,monkeypatch)
+    queue_and_run(dbs[0],context)
+    saved=case/'saved'
+    shutil.copytree(source.parent, saved/'CARD')
+    data=(case,ws,reg,dbs,saved/'CARD'/source.name,context)
+    monkeypatch.setattr(main,'IMPORT_ROOT',saved)
+    monkeypatch.setattr(main,'SOURCE_HELPER_ENABLED',False)
+    monkeypatch.setenv('KAMERA_SOURCE_HELPER_ENABLED','false')
     def request():return json.loads(main.api_run_folder_import({'source_root_key':'saved','source_relative_path':'CARD','source_mode':'folder'}).body)
     def child(sd,mode,point,evidence):
         case,ws,reg,dbs,source,context=sd

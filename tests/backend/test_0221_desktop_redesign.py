@@ -7,7 +7,8 @@ def test_0222_version():
     assert main.APP_VERSION == PACKAGE_VERSION
 
 
-def test_0221_import_uses_three_source_cards_and_keeps_all_paths():
+def test_0221_import_uses_three_source_cards_and_keeps_all_paths(monkeypatch):
+    monkeypatch.setattr(main, 'SOURCE_HELPER_ENABLED', True)
     html = main.index()
 
     assert 'id="bk-source-trigger"' not in html

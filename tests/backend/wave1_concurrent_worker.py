@@ -4,6 +4,8 @@ The historical concurrency worker and all preservation assertions stay intact.
 """
 from pathlib import Path
 import ast,hashlib,json,os,sys,time,traceback
+# Its historical fixture queues an approved SD import in synthetic storage.
+os.environ['KAMERA_SOURCE_HELPER_ENABLED'] = 'true'
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'qa/f14/original'))
 from app import import_publication as pub
 boundary=sys.argv[3];control=Path(sys.argv[4]);native=pub._native_rename;count=0
