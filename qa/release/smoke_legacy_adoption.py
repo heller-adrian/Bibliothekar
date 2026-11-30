@@ -132,6 +132,31 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
     def read_storage_status():
         return api("/api/settings/storage-health")
 
+    inventory = "/api/settings/archive-inventory"
+
+    def await_inventory(identifier, *, terminal):
+        for _ in range(180):
+            state = api(inventory)
+            assert state["id"] == identifier, state
+            if state["status"] == terminal:
+                return state
+            assert state["status"] in {"queued", "running", "interrupted", "cancelling"}, state
+            time.sleep(0.5)
+        raise AssertionError(f"Archive inventory did not reach {terminal}")
+
+    def start_inventory():
+        return api(inventory, method="POST", expected=202, wait_for_startup=True)["id"]
+
+    def wait_for_hashing(identifier):
+        for _ in range(200):
+            state = api(inventory)
+            assert state["id"] == identifier, state
+            if state["status"] == "running" and state["phase"] == "hashing":
+                return state
+            assert state["status"] in {"queued", "running"}, state
+            time.sleep(0.05)
+        raise AssertionError("Archive inventory never reached hashing")
+
     def wait_ready(expected=200):
         for attempt in range(90):
             try:
@@ -212,13 +237,30 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
                             "import socket; assert socket.socket().connect_ex(('127.0.0.1', 8090)) != 0"],
                            check=True)
         return
+    if method in {"archive-inventory-rc3-baseline", "archive-inventory-rc3-upgrade"}:
+        [backup] = archive.glob(".bibliothekar-adoption-*/original-xmp-*.xmp")
+        wait_for_write_admission(read_storage_status)
+        previous = api(inventory)
+        scan = await_inventory(start_inventory(), terminal="completed")
+        notices = api("/api/external-change-notices/state")["required"]
+        recorded = [item for item in notices if item["notice_key"] == "archive_inventory_scan:unassigned"]
+        if method == "archive-inventory-rc3-baseline":
+            assert scan["result"]["unassigned"] == 1, scan
+            [notice] = recorded
+            assert notice["details"]["examples"] == [{"path": str(backup.relative_to(archive)), "kind": "unassigned"}]
+        else:
+            assert previous["result"]["unassigned"] == 1, previous
+            assert scan["technical_backups"] == 1 and not any(scan["result"].values()), scan
+            assert not recorded, recorded
+            print("Upgrade resolved the RC3 XMP inventory notice without changing the archive.")
+        return
     if method == "archive-inventory":
-        endpoint = "/api/settings/archive-inventory"
         summary = api("/api/archive/summary")
         assert summary["released_count"] == 1, summary
-        assert api(endpoint)["status"] == "idle"
+        assert api(inventory)["status"] == "idle"
         assert b'id="bk-archive-scan-start"' in request("/transfer")
-        assert api(endpoint)["status"] == "idle"
+        assert b'id="bk-archive-scan-cancel"' in request("/transfer")
+        assert api(inventory)["status"] == "idle"
 
         [original] = [path for path in archive.rglob("*") if path.suffix.casefold() == ".raf"]
         old = original.read_bytes()
@@ -232,33 +274,17 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         stamp = outside.stat()
 
         wait_for_write_admission(read_storage_status)
-        queued = api(endpoint, method="POST", expected=202)
-        job_id = queued["id"]
-        assert api(endpoint, method="POST", expected=202)["id"] == job_id
-        for _ in range(200):
-            before = api(endpoint)
-            if before["status"] == "running" and before["phase"] == "hashing":
-                assert before["total"] >= 3
-                break
-            assert before["status"] in {"queued", "running"}, before
-            time.sleep(0.05)
-        else:
-            raise AssertionError("Archive inventory never reached hashing")
+        job_id = start_inventory()
+        assert start_inventory() == job_id
+        before = wait_for_hashing(job_id)
+        assert before["total"] >= 3
         subprocess.run(["docker", "kill", container], check=True)
         subprocess.run(["docker", "start", container], check=True)
         base = address()
         wait_ready()
         login()
 
-        for _ in range(180):
-            result = api(endpoint)
-            assert result["id"] == job_id, result
-            if result["status"] == "completed":
-                break
-            assert result["status"] in {"queued", "running", "interrupted"}, result
-            time.sleep(0.5)
-        else:
-            raise AssertionError("Archive inventory did not resume")
+        result = await_inventory(job_id, terminal="completed")
         assert result["attempt"] > before["attempt"], result
         assert result["checked"] == result["total"] and result["percent"] == 100
         assert result["result"]["changed"] == result["result"]["unassigned"] == 1, result
@@ -268,6 +294,19 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         assert original.read_bytes() == changed
         assert api("/api/events/search")["events"][0]["status"] == "archived"
         print("Archive inventory resumed after container termination and reported changes on native ZFS.")
+        to_cancel = start_inventory()
+        wait_for_hashing(to_cancel)
+        pending = api(f"{inventory}/{to_cancel}/cancel", method="POST")
+        assert pending["status"] in {"cancelling", "cancelled"}, pending
+        cancelled = await_inventory(to_cancel, terminal="cancelled")
+        assert cancelled["last_success_at"] == result["last_success_at"]
+        assert cancelled["result"] == result["result"]
+        assert api("/api/archive/summary")["candidates"][0]["verification_invalidated"]
+        outside.unlink()
+        original.write_bytes(old)
+        rescanned = await_inventory(start_inventory(), terminal="completed")
+        assert not any(rescanned["result"].values()), rescanned
+        print("Archive inventory cancelled during hashing and restarted without publishing partial findings on native ZFS.")
         return
     if method == "upgrade-100":
         [library] = api("/api/libraries")["libraries"]
@@ -568,6 +607,20 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         adopt("script", "first")
         return
     event, moves = adopt(method, "first")
+    if current_contract and method == "script" and os.environ.get("ADOPTION_SMOKE_XMP") == "1":
+        wait_for_write_admission(read_storage_status)
+        [original] = archive.glob(".bibliothekar-adoption-*/original-xmp-*.xmp")
+        digest = hashlib.sha256(original.read_bytes()).hexdigest()
+        assert digest in {move["sha256"] for move in moves}
+        extra = original.parent / "unexpected.xmp"
+        subprocess.run(["sudo", "-n", "install", "-m", "0644", str(original), str(extra)], check=True)
+        first_scan = await_inventory(start_inventory(), terminal="completed")
+        assert first_scan["technical_backups"] == first_scan["result"]["unassigned"] == 1, first_scan
+        subprocess.run(["sudo", "-n", "rm", "--", str(extra)], check=True)
+        next_scan = await_inventory(start_inventory(), terminal="completed")
+        assert next_scan["technical_backups"] == 1 and not next_scan["result"]["unassigned"], next_scan
+        assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
+        print("Archive inventory verified original XMP backups and still detected unknown files on native ZFS.")
     if method == "manual":
         previous = {item["target_path"]: item["sha256"] for item in moves}
         documents = {path: path.read_bytes() for path in archive.rglob("event.json")}

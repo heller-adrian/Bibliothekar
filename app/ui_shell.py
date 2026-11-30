@@ -4673,6 +4673,7 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
   }
 
   const archiveScanButton = document.getElementById("bk-archive-scan-start");
+  const archiveScanCancel = document.getElementById("bk-archive-scan-cancel");
   const archiveScanProgress = document.getElementById("bk-archive-scan-progress");
   const archiveScanState = document.getElementById("bk-archive-scan-state");
   const archiveScanLast = document.getElementById("bk-archive-scan-last");
@@ -4680,7 +4681,8 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
   const archiveScanDialog = document.getElementById("bk-settings-dialog");
   let archiveScanTimer;
   let archiveScanRequest = 0;
-  const archiveScanActive = new Set(["queued", "running", "interrupted"]);
+  let archiveScanId;
+  const archiveScanActive = new Set(["queued", "running", "interrupted", "cancelling"]);
   function archiveScanText(de, en) {
     return document.documentElement.dataset.bkLocale === "de" ? de : en;
   }
@@ -4692,7 +4694,12 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
 
   function renderArchiveScan(state) {
     const active = archiveScanActive.has(state.status);
+    const cancelling = state.status === "cancelling";
+    archiveScanId = state.id;
     archiveScanButton.disabled = active;
+    archiveScanCancel.hidden = !active;
+    archiveScanCancel.disabled = !state.id || cancelling;
+    archiveScanCancel.textContent = archiveScanText("Scan abbrechen", "Cancel scan");
     archiveScanProgress.hidden = !active;
     if (state.percent == null) archiveScanProgress.removeAttribute("value");
     else archiveScanProgress.value = state.percent;
@@ -4703,11 +4710,14 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
       completed: ["Scan abgeschlossen", "Scan complete"],
       failed: ["Scan fehlgeschlagen", "Scan failed"],
       interrupted: ["Unterbrochen · wird erneut gestartet", "Interrupted · restarting"],
+      cancelling: ["Scan wird abgebrochen", "Cancelling scan"],
+      cancelled: ["Scan abgebrochen", "Scan cancelled"],
     };
     const status = state.status === "running" ? state.phase : state.status;
     const counters = Number.isInteger(state.total)
       ? " · " + state.checked + " / " + state.total + " " + archiveScanText("Dateien", "files")
-        + (state.percent == null ? "" : " · " + state.percent + " %")
+        + (state.percent == null ? "" : " · " + state.percent + " %"
+          + (state.total_bytes > 0 ? archiveScanText(" der Daten", " of data") : ""))
       : "";
     const eta = state.eta_seconds == null
       ? archiveScanText("Wird berechnet", "Calculating")
@@ -4715,7 +4725,8 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
         ? archiveScanText("Weniger als eine Minute", "Less than a minute")
         : archiveScanText("Ca. ", "About ") + Math.ceil(state.eta_seconds / 60) + " min";
     archiveScanState.textContent = archiveScanText(...phases[status]) + counters
-      + (active ? " · " + archiveScanText("Restzeit", "Time remaining") + " · " + eta : "")
+      + (state.status === "running" && state.phase === "hashing"
+        ? " · " + archiveScanText("Restzeit", "Time remaining") + " · " + eta : "")
       + (state.status === "failed" && state.error ? " · " + state.error : "");
     archiveScanLast.textContent = archiveScanText("Letzter erfolgreicher Scan", "Last successful scan") + " · "
       + (state.last_success_at ? new Date(state.last_success_at).toLocaleString(document.documentElement.lang)
@@ -4725,17 +4736,25 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
       ? findings.map(([kind, count]) => archiveScanText(...archiveScanKinds[kind]) + " " + count).join(" · ")
         + " · " + archiveScanText("Details unter Aufgaben", "See Tasks for details")
       : state.result ? archiveScanText("Keine Abweichungen gefunden.", "No differences found.") : "";
+    if (state.technical_backups) {
+      archiveScanResult.textContent += " · " + archiveScanText("Technische Übernahmesicherungen", "Technical adoption backups")
+        + " " + state.technical_backups;
+    }
     const pending = archiveScanDialog?.open && !archiveScanButton.closest(".bk-settings-panel").hidden;
     if (pending && active) archiveScanTimer = setTimeout(() => refreshArchiveScan(), 2000);
   }
 
-  async function refreshArchiveScan(method="GET") {
+  async function refreshArchiveScan(method="GET", scanId=null) {
     if (!archiveScanButton) return;
     const request = ++archiveScanRequest;
     clearTimeout(archiveScanTimer);
-    if (method==="POST") archiveScanButton.disabled = true;
+    if (method==="POST") {
+      archiveScanButton.disabled = true;
+      archiveScanCancel.disabled = true;
+    }
     try {
-      const state = await bkJson("/api/settings/archive-inventory", {method, cache:"no-store"});
+      const path = "/api/settings/archive-inventory" + (scanId ? "/" + encodeURIComponent(scanId) + "/cancel" : "");
+      const state = await bkJson(path, {method, cache:"no-store"});
       if (request === archiveScanRequest) {
         renderArchiveScan(state);
         if (state.status === "completed") window.dispatchEvent(new Event("bk-activity-refresh"));
@@ -4749,6 +4768,9 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
     }
   }
   archiveScanButton?.addEventListener("click", () => refreshArchiveScan("POST"));
+  archiveScanCancel?.addEventListener("click", () => {
+    if (archiveScanId) refreshArchiveScan("POST", archiveScanId);
+  });
   archiveScanDialog?.addEventListener("close", () => clearTimeout(archiveScanTimer));
   window.addEventListener("bk-language-changed", () => {
     if (archiveScanDialog?.open && archiveScanButton && !archiveScanButton.closest(".bk-settings-panel").hidden) {
@@ -6086,7 +6108,10 @@ def _shell_markup(active_area: str, subarea: str | None) -> str:
         </div>
         <p id="bk-archive-scan-last" class="bk-language-note" data-bk-preserve-language></p>
         <p id="bk-archive-scan-state" class="bk-language-note" role="status" data-bk-preserve-language></p>
-        <progress id="bk-archive-scan-progress" max="100" aria-label="Fortschritt des Archivscans" hidden></progress>
+        <div class="bk-library-actions">
+          <progress id="bk-archive-scan-progress" max="100" aria-label="Fortschritt des Archivscans" hidden></progress>
+          <button id="bk-archive-scan-cancel" type="button" data-bk-preserve-language hidden>Scan abbrechen</button>
+        </div>
         <p id="bk-archive-scan-result" class="bk-language-note" data-bk-preserve-language></p>
       </section>
       <section class="bk-settings-group">

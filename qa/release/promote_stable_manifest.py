@@ -51,9 +51,14 @@ def main(phase):
     version = version_tag.removeprefix("v")
     source = os.environ["RELEASE_SOURCE"]
     public = token("pull")
-    old = {tag: read(tag, public)[0] for tag in ("1.0.0", "v1.0.0")}
+    previous = os.environ.get("PREVIOUS_STABLE_TAG", "v1.0.0")
+    protected = ("1.0.0", "v1.0.0", previous.removeprefix("v"), previous)
+    old = {tag: read(tag, public)[0] for tag in dict.fromkeys(protected)}
     actual, media_type, data = read(digest, public)
     assert actual == digest == read(f"patch-{version}-{source}", public)[0]
+    candidate = os.environ.get("RELEASE_CANDIDATE_TAG", version_tag)
+    if candidate != version_tag:
+        assert read(candidate, public)[0] == digest, "The release candidate image differs from the qualified digest."
 
     if phase == "latest":
         assert all(read(tag, public)[0] == digest for tag in (version, version_tag))
@@ -73,7 +78,7 @@ def main(phase):
         if current == digest:
             continue
         if tag == "latest":
-            assert current == old["v1.0.0"], "The stable channel advanced during release preparation."
+            assert current == old[previous], "The stable channel advanced during release preparation."
         else:
             assert current is None, f"Version tag {tag} already has a different digest."
         changes.append(tag)

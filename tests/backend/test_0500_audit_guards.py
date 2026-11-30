@@ -77,6 +77,31 @@ def test_stable_release_workflow_never_force_retags(monkeypatch) -> None:
         publisher.main("version")
 
 
+def test_stable_release_requires_the_qualified_candidate_digest(monkeypatch) -> None:
+    from qa.release import promote_stable_manifest as publisher
+
+    source = "1" * 40
+    digest = "sha256:" + "2" * 64
+    for key, value in {
+        "TAG": "v1.1.3", "RELEASE_SOURCE": source, "RELEASE_DIGEST": digest,
+        "RELEASE_CANDIDATE_TAG": "v1.1.3-rc.4", "PREVIOUS_STABLE_TAG": "v1.1.2",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+    def public_only(scope):
+        assert scope == "pull"
+        return "unused-test-token"
+
+    def read(ref, _bearer):
+        value = digest if ref in {digest, f"patch-1.1.3-{source}"} else "sha256:" + "3" * 64
+        return value, "application/vnd.oci.image.index.v1+json", b"manifest"
+
+    monkeypatch.setattr(publisher, "token", public_only)
+    monkeypatch.setattr(publisher, "read", read)
+    with pytest.raises(AssertionError, match="release candidate image differs"):
+        publisher.main("version")
+
+
 def test_storage_rename_error_path_restores_confirmed_job_prefixes() -> None:
     # Historical rename/rollback contract is preserved in the QA package.
     # Its replacement must have no filesystem or SQL mutation path at all.

@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path, PurePosixPath
 import time
 from uuid import uuid4
@@ -9,15 +10,22 @@ from uuid import uuid4
 from app.database import database_connection
 from app.event_inventory import IGNORED_EVENT_FILES
 from app.external_changes import record_notice, resolve_notice_key
+from app.legacy_adoption_host import ExecutionError, inode
+from app.legacy_adoption_package import completed_archive_backups
 from app.legacy_adoption_paths import (
     AdoptionError, bound_directory, bound_file, bound_sha256, file_identity, walk_bound_files,
 )
-from app.root_operations import RootOperationBusy, protect, validate_active_roots
+from app.root_operations import RootOperationBusy, RootOperationError, protect, validate_active_roots
 
 _KEY = "archive_inventory_scan"
-_ACTIVE = {"queued", "running", "interrupted"}
+_ACTIVE = {"queued", "running", "interrupted", "cancelling"}
 _KINDS = ("added", "missing", "moved", "changed", "unassigned")
 _NOTICE_KIND = "archive_inventory_scan"
+_ADOPTION_HOLDING_PREFIX = ".bibliothekar-adoption-"
+
+
+class _ScanCancelled(Exception):
+    pass
 
 
 def _now():
@@ -26,10 +34,20 @@ def _now():
 
 def _get(connection):
     row = connection.execute("SELECT value_json FROM app_settings WHERE setting_key=?", (_KEY,)).fetchone()
-    return json.loads(row[0]) if row else {"status": "idle", "last_success_at": None}
+    if row is None:
+        return {"status": "idle", "last_success_at": None}
+    state = json.loads(row[0])
+    cancellation = state.pop("cancellation", None)
+    if state["status"] == "idle" and cancellation in {"cancelling", "cancelled"}:
+        state["status"] = cancellation
+    return state
 
 
 def _save(connection, state):
+    if state["status"] in {"cancelling", "cancelled"}:
+        # RC3 sees an idle scan on image rollback and cannot restart an
+        # explicitly cancelled job or render an unknown status.
+        state = dict(state, status="idle", cancellation=state["status"])
     connection.execute(
         """INSERT INTO app_settings(setting_key,value_json,updated_at) VALUES (?,?,?)
            ON CONFLICT(setting_key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at""",
@@ -52,7 +70,29 @@ def enqueue(database_path):
             "id": uuid4().hex, "status": "queued", "phase": "discovery", "attempt": 0,
             "checked": 0, "total": None, "percent": None, "eta_seconds": None,
             "last_success_at": previous["last_success_at"], "result": previous.get("result"),
+            "technical_backups": previous.get("technical_backups", 0),
         }
+        _save(connection, state)
+        return state
+
+
+def _cancelled(state):
+    state.update(status="cancelled", eta_seconds=None)
+    state.pop("error", None)
+
+
+def cancel(database_path, scan_id):
+    with database_connection(database_path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        state = _get(connection)
+        if state.get("id") != scan_id:
+            return state
+        if state["status"] == "running":
+            state.update(status="cancelling", eta_seconds=None)
+        elif state["status"] in {"queued", "interrupted"}:
+            _cancelled(state)
+        else:
+            return state
         _save(connection, state)
         return state
 
@@ -104,6 +144,18 @@ def _catalogue(connection, archive_root):
         for path, size, digest in registered.values():
             expected[path].add((event_id, size, digest))
     return events, dict(expected)
+
+
+def _backup_scripts(connection, archive_root):
+    return {_ADOPTION_HOLDING_PREFIX + row["plan_id"]: dict(row) for row in connection.execute("""
+        SELECT plan.id AS plan_id, plan.job_id, job.library_id, script.manifest_sha256, script.host_json
+        FROM legacy_adoption_plans plan
+        JOIN legacy_adoption_jobs job ON job.id = plan.job_id
+        JOIN legacy_adoption_execution execution ON execution.plan_id = plan.id
+        JOIN legacy_adoption_scripts script ON script.plan_id = plan.id
+        WHERE plan.state = 'completed' AND execution.phase = 'completed' AND execution.method = 'script'
+          AND job.archive_root = ?
+        """, (str(archive_root),))}
 
 
 def _findings(events, expected, actual):
@@ -210,25 +262,53 @@ def run(database_path, workspace_path, archive_root, stopping):
         state = _get(connection)
         if state["status"] not in _ACTIVE or stopping():
             return False
-        state.update(status="running", phase="discovery", checked=0, total=None,
+        if state["status"] == "cancelling":
+            _cancelled(state)
+            _save(connection, state)
+            return True
+        state.update(status="running", phase="discovery", checked=0, total=None, total_bytes=None,
                      percent=None, eta_seconds=None, attempt=state["attempt"] + 1)
         state.pop("error", None)
         _save(connection, state)
 
+    next_cancel_poll = 0
+
     def check_stop():
+        nonlocal next_cancel_poll
         if stopping():
             raise InterruptedError("Archivscan beim Herunterfahren unterbrochen.")
+        now = time.monotonic()
+        if now >= next_cancel_poll:
+            next_cancel_poll = now + 0.25
+            current = status(database_path)
+            if current.get("id") != state["id"] or current["status"] != "running":
+                raise _ScanCancelled
+
+    def check_current(connection):
+        current = _get(connection)
+        if current.get("id") != state["id"] or current["status"] != "running":
+            raise _ScanCancelled
+
+    def save_progress():
+        with database_connection(database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            check_current(connection)
+            _save(connection, state)
 
     try:
         archive_root = Path(archive_root).resolve(strict=True)
         with database_connection(database_path) as connection:
             connection.execute("BEGIN")
             events, expected = _catalogue(connection, archive_root)
+            scripts = _backup_scripts(connection, archive_root)
 
         def files(root_fd):
-            for path, parent, filename, info in walk_bound_files(root_fd, PurePosixPath(), validate_names=False):
+            for path, parent, filename, info in walk_bound_files(
+                root_fd, PurePosixPath(), lambda *_: check_stop(), validate_names=False,
+            ):
                 check_stop()
-                if path in expected or (filename not in IGNORED_EVENT_FILES and not filename.startswith("._")):
+                if (path in expected or path.startswith(_ADOPTION_HOLDING_PREFIX)
+                        or (filename not in IGNORED_EVENT_FILES and not filename.startswith("._"))):
                     yield path, parent, filename, info
 
         with bound_directory(archive_root) as directory:
@@ -238,9 +318,11 @@ def run(database_path, workspace_path, archive_root, stopping):
             start = last_update = time.monotonic()
             read_bytes = 0
             actual = {}
-            state.update(phase="hashing", total=total, percent=0)
-            with database_connection(database_path) as connection:
-                _save(connection, state)
+            technical = set()
+            backup_proofs = {}
+            archive_identity = inode(os.fstat(directory))
+            state.update(phase="hashing", total=total, total_bytes=total_bytes, percent=0)
+            save_progress()
 
             def report(byte_count):
                 nonlocal read_bytes, last_update
@@ -251,37 +333,62 @@ def run(database_path, workspace_path, archive_root, stopping):
                 elapsed = now - start
                 rate = read_bytes / elapsed
                 state.update(
-                    checked=len(actual),
-                    percent=min(99, int(100 * (read_bytes / total_bytes if total_bytes else len(actual) / max(total, 1)))),
+                    checked=len(actual) + len(technical),
+                    percent=min(99, int(100 * (read_bytes / total_bytes if total_bytes else
+                                              (len(actual) + len(technical)) / max(total, 1)))),
                     eta_seconds=round((total_bytes - read_bytes) / rate) if elapsed >= 5 and rate > 0 else None,
                 )
-                with database_connection(database_path) as connection:
-                    _save(connection, state)
+                save_progress()
                 last_update = now
 
             for path, parent, filename, _ in files(directory):
                 if path not in planned:
                     raise AdoptionError("Der Archivbestand hat sich während der Erfassung geändert.")
+                folder, _, basename = path.partition("/")
+                proof = None
+                if path not in expected and folder in scripts and basename == filename:
+                    if folder not in backup_proofs:
+                        try:
+                            backup_proofs[folder] = completed_archive_backups(
+                                scripts[folder], archive_identity, inode(os.fstat(parent)),
+                            )
+                        except (AdoptionError, ExecutionError, RootOperationError, OSError, ValueError, KeyError, TypeError):
+                            # Missing or unqualified evidence leaves all files visible.
+                            backup_proofs[folder] = {}
+                    proof = backup_proofs[folder].get(filename)
                 with bound_file(parent, filename, planned[path]) as (descriptor, info):
                     digest = bound_sha256(descriptor, check_stop, progress_callback=report)
+                if proof == (planned[path][:4], digest):
+                    technical.add(path)
+                else:
                     actual[path] = (info.st_size, digest)
                 report(0)
-            if actual.keys() != planned.keys():
+            if actual.keys() | technical != planned.keys():
                 raise AdoptionError("Der Archivbestand hat sich während der Erfassung geändert.")
 
         check_stop()
         groups = _findings(events, expected, actual)
         with database_connection(database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
+            check_current(connection)
             validate_active_roots()
-            if _catalogue(connection, archive_root) != (events, expected):
+            if (_catalogue(connection, archive_root) != (events, expected)
+                    or _backup_scripts(connection, archive_root) != scripts):
                 raise AdoptionError("Der Bibliothekskatalog hat sich während der Erfassung geändert. Bitte erneut scannen.")
             state["checked"] = total
+            state["technical_backups"] = len(technical)
             _publish(connection, state, events, groups, archive_root)
-    except (InterruptedError, AdoptionError, OSError, ValueError, RuntimeError) as error:
-        state.update(status="interrupted" if isinstance(error, InterruptedError) else "failed",
-                     eta_seconds=None, error=str(error))
+    except (_ScanCancelled, InterruptedError, AdoptionError, OSError, ValueError, RuntimeError) as error:
         with database_connection(database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = _get(connection)
+            if current.get("id") != state["id"]:
+                return True
+            if current["status"] == "cancelling" or isinstance(error, _ScanCancelled):
+                _cancelled(state)
+            else:
+                state.update(status="interrupted" if isinstance(error, InterruptedError) else "failed",
+                             eta_seconds=None, error=str(error))
             _save(connection, state)
             if state["status"] == "failed":
                 connection.execute("""
@@ -292,7 +399,8 @@ def run(database_path, workspace_path, archive_root, stopping):
 
 
 def process_next(context, stopping):
-    if status(context.database_path)["status"] not in _ACTIVE or stopping():
+    pending = status(context.database_path)
+    if pending["status"] not in _ACTIVE or stopping():
         return False
     try:
         return run(context.database_path, context.workspace_root, context.archive_root, stopping)
@@ -303,7 +411,10 @@ def process_next(context, stopping):
         with database_connection(context.database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             state = _get(connection)
-            if state["status"] in _ACTIVE:
-                state.update(status="failed", error=str(error), eta_seconds=None)
+            if state.get("id") == pending["id"] and state["status"] in _ACTIVE:
+                if state["status"] == "cancelling":
+                    _cancelled(state)
+                else:
+                    state.update(status="failed", error=str(error), eta_seconds=None)
                 _save(connection, state)
         return False

@@ -5723,6 +5723,14 @@ def api_start_archive_inventory() -> dict[str, Any]:
     return result
 
 
+@app.post("/api/settings/archive-inventory/{scan_id}/cancel", tags=["Archiv"])
+@_root_request
+def api_cancel_archive_inventory(scan_id: str) -> dict[str, Any]:
+    result = archive_inventory_scan.cancel(current_database_file(), scan_id)
+    RELEASE_WORKER_WAKE.set()
+    return result
+
+
 @app.post(
     "/api/jobs/{job_id}/events/{event_id}/archive-verify",
     tags=["Archivübernahme"],

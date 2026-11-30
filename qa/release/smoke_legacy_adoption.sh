@@ -50,16 +50,18 @@ if [[ -n "$previous_image" ]]; then
   fi
   if [[ "$suite" == rc113 ]]; then
     stable_112="ghcr.io/heller-adrian/bibliothekar@sha256:a62c29229192ec9eac433469d500ea57d4c8aebed974c5a3e0d89ba16439ad8a"
+    previous_rc3="ghcr.io/heller-adrian/bibliothekar@sha256:0ea360207633da8240e5cf03cdc644b0fca7b7eb84788ea3371a91b888495f9c"
     docker pull "$stable_112"
-    methods+=(upgrade-112 upgrade-112-removable catalog)
+    docker pull "$previous_rc3"
+    methods+=(upgrade-112 upgrade-112-removable upgrade-113-rc3 upgrade-113-rc3-removable catalog)
   fi
 fi
 
 start_container() {
   local -a extra=()
   case "$method" in
-    upgrade-112) extra+=(--user 568:568 --cap-drop ALL -e KAMERA_SOURCE_HELPER_ENABLED=false) ;;
-    upgrade-112-removable) extra+=(--privileged -e KAMERA_SOURCE_HELPER_ENABLED=true) ;;
+    upgrade-112|upgrade-113-rc3) extra+=(--user 568:568 --cap-drop ALL -e KAMERA_SOURCE_HELPER_ENABLED=false) ;;
+    upgrade-112-removable|upgrade-113-rc3-removable) extra+=(--privileged -e KAMERA_SOURCE_HELPER_ENABLED=true) ;;
   esac
   if [[ "$method" == catalog ]]; then
     if [[ "${2:-false}" == true ]]; then
@@ -125,7 +127,7 @@ for method in "${methods[@]}"; do
     mkdir -p "$directory"
     printf 'synthetic raw for %s\n' "$method" > "$directory/sample.raf"
     binding=""
-    if [[ "$ADOPTION_SMOKE_XMP" == 1 && ( "$method" == script || "$method" == rollback ) ]]; then
+    if [[ "$ADOPTION_SMOKE_XMP" == 1 && ( "$method" == script || "$method" == rollback || "$method" == upgrade-113-rc3* ) ]]; then
       binding='xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:RawFileName="sample.raf"'
     fi
     cat > "$directory/sample.xmp" <<XML
@@ -150,6 +152,7 @@ XML
     upgrade-111) initial_image="$stable_111"; previous_version=1.1.1 ;;
     upgrade-112-rc1|upgrade-112-rc1-prepared) initial_image="$previous_rc1"; previous_version=1.1.2 ;;
     upgrade-112|upgrade-112-removable) initial_image="$stable_112"; previous_version=1.1.2 ;;
+    upgrade-113-rc3|upgrade-113-rc3-removable) initial_image="$previous_rc3"; previous_version=1.1.3 ;;
     upgrade-100) initial_image="$stable_100" ;;
   esac
   container="$(start_container "$initial_image")"
@@ -170,9 +173,12 @@ XML
       upgrade-112-rc1) fixture=1.1.2-RC1 ;;
     esac
     echo "Upgrade from $fixture retained the registered archive, receipt and SHA-256 on native ZFS."
-  elif [[ "$method" == upgrade-112 || "$method" == upgrade-112-removable ]]; then
-    if [[ "$method" == upgrade-112-removable ]]; then assert_removable_runtime; fi
+  elif [[ "$method" == upgrade-112 || "$method" == upgrade-112-removable || "$method" == upgrade-113-rc3* ]]; then
+    if [[ "$method" == *-removable ]]; then assert_removable_runtime; fi
     ADOPTION_SMOKE_XMP=0 ADOPTION_SMOKE_VERSION="$previous_version" python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" script
+    if [[ "$method" == upgrade-113-rc3* ]]; then
+      ADOPTION_SMOKE_VERSION="$previous_version" python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" archive-inventory-rc3-baseline
+    fi
     find "$archive" -type f -print0 | sort -z | xargs -0 sha256sum > "$scratch/upgrade-archive.sha256"
     test -s "$scratch/upgrade-archive.sha256"
     docker stop "$container" >/dev/null
@@ -185,11 +191,11 @@ XML
     container="$(start_container "$image")"
     python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade
     sha256sum --check "$scratch/upgrade-archive.sha256"
-    echo "Upgrade from 1.1.2 retained the registered archive, receipt and SHA-256 on native ZFS."
-    if [[ "$method" == upgrade-112-removable ]]; then
+    echo "Upgrade from $previous_version retained the registered archive, receipt and SHA-256 on native ZFS."
+    if [[ "$method" == *-removable ]]; then
       assert_removable_runtime
       python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade-removable
-      echo "Legacy privileged Custom App upgraded from 1.1.2 with the image default user on native ZFS."
+      echo "Legacy privileged Custom App upgraded from $previous_version with the image default user on native ZFS."
     fi
     docker stop "$container" >/dev/null
     docker rm "$container" >/dev/null
@@ -201,23 +207,28 @@ XML
       sudo cp -a "$install_root/appdata-backup/$part" "$install_root/appdata/"
     done
     container="$(start_container "$image")"
-    if [[ "$method" == upgrade-112-removable ]]; then assert_removable_runtime; fi
+    if [[ "$method" == *-removable ]]; then assert_removable_runtime; fi
     python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" restore-appdata
     sha256sum --check "$scratch/upgrade-archive.sha256"
-    echo "$method restored copied 1.1.2 AppData while preserving the registered archive and SHA-256."
+    echo "$method restored copied $previous_version AppData while preserving the registered archive and SHA-256."
+    if [[ "$method" == upgrade-113-rc3* ]]; then
+      python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" archive-inventory-rc3-upgrade
+    fi
     docker stop "$container" >/dev/null
     docker rm "$container" >/dev/null
-    container="$(start_container "$stable_112")"
-    if [[ "$method" == upgrade-112-removable ]]; then assert_removable_runtime; fi
-    ADOPTION_SMOKE_VERSION=1.1.2 python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade
+    container="$(start_container "$initial_image")"
+    if [[ "$method" == *-removable ]]; then assert_removable_runtime; fi
+    ADOPTION_SMOKE_VERSION="$previous_version" python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade
     sha256sum --check "$scratch/upgrade-archive.sha256"
     if [[ "$method" == upgrade-112 ]]; then
       echo "The folder-only profile reopened the existing catalogue after image rollback."
       docker rm -f "$container" >/dev/null
       container="$(start_container "$image")"
       python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" archive-inventory
-    else
+    elif [[ "$method" == upgrade-112-removable ]]; then
       echo "The legacy privileged profile reopened its existing catalogue after image rollback."
+    else
+      echo "$method reopened its existing catalogue after rollback to RC3."
     fi
   elif [[ "$method" == upgrade-112-rc1-prepared ]]; then
     export ADOPTION_SMOKE_HANDOFF="$scratch/rc1-prepared.json"

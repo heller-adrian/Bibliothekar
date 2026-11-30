@@ -19,6 +19,7 @@ async function test(browser, lang, width) {
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   let posts = 0;
+  let cancels = 0;
   let state = {status: "idle", last_success_at: null};
   await page.route(origin + "/**", route => {
     const url = new URL(route.request().url());
@@ -36,8 +37,15 @@ async function test(browser, lang, width) {
     if (url.pathname === "/api/settings/archive-inventory") {
       if (route.request().method() === "POST") {
         posts += 1;
-        state = {id: "scan", status: "running", phase: "hashing", checked: 3, total: 23, percent: 13, eta_seconds: null};
+        state = {id: "scan-" + posts, status: "running", phase: "hashing", checked: 3, total: 23,
+          total_bytes: 230, percent: 13, eta_seconds: null};
       }
+      return route.fulfill({json: state});
+    }
+    if (url.pathname === "/api/settings/archive-inventory/scan-1/cancel") {
+      assert.equal(route.request().method(), "POST");
+      cancels += 1;
+      state = {...state, status: "cancelling"};
       return route.fulfill({json: state});
     }
     if (url.pathname === "/api/operations/status")
@@ -76,6 +84,21 @@ async function test(browser, lang, width) {
   await progress.waitFor({state: "visible"});
   assert.equal(await scan.isDisabled(), true);
   assert.equal(posts, 1);
+  const cancel = page.locator("#bk-archive-scan-cancel");
+  assert.equal(await cancel.innerText(), lang === "de" ? "Scan abbrechen" : "Cancel scan");
+  assert.match(await status.innerText(), lang === "de" ? /13 % der Daten/ : /13 % of data/);
+  await cancel.click();
+  await page.waitForFunction(() => /Scan wird abgebrochen|Cancelling scan/.test(
+    document.getElementById("bk-archive-scan-state").textContent));
+  assert.equal(await cancel.isDisabled(), true);
+  assert.equal(cancels, 1);
+  state = {...state, status: "cancelled"};
+  await progress.waitFor({state: "hidden"});
+  await cancel.waitFor({state: "hidden"});
+  assert.match(await status.innerText(), lang === "de" ? /Scan abgebrochen/ : /Scan cancelled/);
+  await scan.click();
+  await progress.waitFor({state: "visible"});
+  assert.equal(posts, 2);
 
   state = {...state, status: "completed", checked: 23, percent: 100, last_success_at: "2026-11-27T18:00:00Z",
     result: {changed: 1}};
