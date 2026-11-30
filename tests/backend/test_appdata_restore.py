@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 import shutil
 
 import pytest
@@ -117,3 +118,48 @@ def test_recovery_api_requires_owner_session_and_csrf(copied_backup, monkeypatch
     })
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()['storage_health']['ready'] and restarts == [True]
+
+
+def test_recovery_page_allows_a_second_diagnosis_and_recheck_after_failure(tmp_path):
+    from tests.backend.test_rc3_mobile import node
+
+    html = storage_warning_html({'issues': [], 'existing_installation': True})
+    [handler] = [script for script in re.findall(r'<script>(.*?)</script>', html, re.S)
+                 if 'storage-diagnostics-open' in script]
+    node(tmp_path, '''
+const assert = require('node:assert/strict');
+const controls = new Map();
+function control(id) {
+  if (id === 'storage-initialize' || id === 'storage-appdata-restore') return null;
+  if (!controls.has(id)) controls.set(id, new EventTarget());
+  return controls.get(id);
+}
+globalThis.document = {
+  getElementById: control, querySelectorAll: () => [], documentElement: {dataset: {}}, cookie: '',
+};
+globalThis.localStorage = {getItem: () => null};
+globalThis.window = {};
+const calls = [];
+globalThis.fetch = async (path) => {
+  calls.push(path);
+  if (path.endsWith('recovery-diagnostics')) return {ok: true, json: async () => ({libraries: []})};
+  return {ok: false, json: async () => ({detail: 'Storage still unavailable'})};
+};
+''' + handler + '''
+(async () => {
+  const diagnostics = control('storage-diagnostics-open');
+  const retry = control('storage-retry');
+  for (let index = 0; index < 2; index++) {
+    for (const button of [diagnostics, retry]) {
+      button.dispatchEvent(new Event('click'));
+      assert.equal(button.disabled, true);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(button.disabled, false);
+    }
+  }
+  assert.deepEqual(calls, Array.from({length: 2}, () => [
+    '/api/settings/recovery-diagnostics', '/api/settings/storage-recheck',
+  ]).flat());
+  assert.equal(control('storage-setup-result').textContent, 'Storage still unavailable');
+})().catch(error => {console.error(error); process.exitCode = 1});
+''')

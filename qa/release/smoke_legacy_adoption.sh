@@ -24,24 +24,31 @@ test "$(docker image inspect "$image" --format '{{index .Config.Labels "org.open
 export ADOPTION_SMOKE_VERSION="$(python -c 'from app import __version__; print(__version__)')"
 export ADOPTION_SMOKE_PROTOCOL=current
 export ADOPTION_SMOKE_XMP=0
-if [[ "${4:-}" == rc112 || "${4:-}" == rc113 ]]; then export ADOPTION_SMOKE_XMP=1; fi
+suite="${4:-}"
+previous_image="${3:-}"
+# Both deployment profiles are mandatory for every supported release version,
+# including callers that qualify an immutable image without branch-specific flags.
+if [[ "$(printf '%s\n' 1.1.3 "$ADOPTION_SMOKE_VERSION" | sort -V | head -n1)" == 1.1.3 ]]; then
+  suite=rc113
+  previous_image="${previous_image:-ghcr.io/heller-adrian/bibliothekar@sha256:c9c2077374643d0598dbadbf976f26da76a9958343e6d39c221efb411b38ac36}"
+fi
+if [[ "$suite" == rc112 || "$suite" == rc113 ]]; then export ADOPTION_SMOKE_XMP=1; fi
 export ADOPTION_SMOKE_PASSWORD=synthetic-legacy-adoption-smoke-password
 methods=(manual script rollback skip review)
-previous_image="${3:-}"
 if [[ -n "$previous_image" ]]; then
   [[ "$previous_image" =~ ^ghcr\.io/heller-adrian/bibliothekar@sha256:[0-9a-f]{64}$ ]]
   stable_100="ghcr.io/heller-adrian/bibliothekar@sha256:5a1d1053d39d011a4236735cf51ad7e70a35b369a981c63b99b3c82c1f4240fb"
   docker pull "$stable_100"
   docker pull "$previous_image"
   methods+=(upgrade-rc22 upgrade-100)
-  if [[ "${4:-}" == rc112 || "${4:-}" == rc113 ]]; then
+  if [[ "$suite" == rc112 || "$suite" == rc113 ]]; then
     stable_111="ghcr.io/heller-adrian/bibliothekar@sha256:b47c8422ea53c6c3ec890e8f182643ef4f144a03ec770d1ab979bdf5f9121520"
     previous_rc1="ghcr.io/heller-adrian/bibliothekar@sha256:ea267ab15c8d7fb34f7dcf3eaa7a5ca86eeb7ca45691da2c4a2c10e3290e8d7a"
     docker pull "$stable_111"
     docker pull "$previous_rc1"
     methods+=(upgrade-111 upgrade-112-rc1 upgrade-112-rc1-prepared)
   fi
-  if [[ "${4:-}" == rc113 ]]; then
+  if [[ "$suite" == rc113 ]]; then
     stable_112="ghcr.io/heller-adrian/bibliothekar@sha256:a62c29229192ec9eac433469d500ea57d4c8aebed974c5a3e0d89ba16439ad8a"
     docker pull "$stable_112"
     methods+=(upgrade-112 upgrade-112-removable catalog)

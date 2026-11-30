@@ -36,3 +36,5 @@ After restarting Bibliothekar, open **Repair options → Check restored AppData*
 Physical reader and USB drive insertion, removal and repeated reinsertion are manual acceptance checks on supported hardware. The automated device responses and mount-policy fixtures are synthetic.
 
 The standard deployment choices follow the [TrueNAS app contribution guide](https://github.com/truenas/apps/blob/master/CONTRIBUTIONS.md) and [TrueNAS app storage documentation](https://www.truenas.com/docs/scale/apps/appsscreens/).
+
+Release qualification for 1.1.3 and later runs the native ZFS startup, upgrade, cold backup, restore and image rollback scenarios for both profiles. The legacy fixture runs with the image's default user. The standard fixture runs as UID/GID 568 with all capabilities dropped. A new branch or release tag uses these same scenarios.

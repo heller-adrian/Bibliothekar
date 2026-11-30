@@ -172,9 +172,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}li{margin:12px 0}code{font-size:
    const response=await fetch(path,{method:'POST',headers,credentials:'same-origin',body:JSON.stringify(payload)});
    let data={};try{data=await response.json()}catch(_){}if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:JSON.stringify(data.detail||data));return data;
  }
- document.getElementById('storage-diagnostics-open').addEventListener('click',async e=>{
+ const diagnosticsButton=document.getElementById('storage-diagnostics-open');
+ diagnosticsButton.addEventListener('click',async()=>{
   const panel=document.getElementById('storage-diagnostics'),target=document.getElementById('storage-diagnostics-content');
-  panel.hidden=false;e.currentTarget.disabled=true;target.textContent='';
+  panel.hidden=false;diagnosticsButton.disabled=true;target.textContent='';
   try{
    const response=await fetch('/api/settings/recovery-diagnostics',{credentials:'same-origin'});
    if(!response.ok)throw new Error('HTTP '+response.status);
@@ -190,9 +191,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}li{margin:12px 0}code{font-size:
    if(data.startup_error)add('p',data.startup_error);
    for(const error of data.errors||[])add('pre',JSON.stringify(error));
   }catch(error){target.textContent=error.message}
-  finally{e.currentTarget.disabled=false}
+  finally{diagnosticsButton.disabled=false}
  });
- document.getElementById('storage-retry').addEventListener('click',async e=>{e.currentTarget.disabled=true;try{await post('/api/settings/storage-recheck',{});location.reload()}catch(error){result.textContent=error.message;e.currentTarget.disabled=false}});
+ const retryButton=document.getElementById('storage-retry');
+ retryButton.addEventListener('click',async()=>{
+  retryButton.disabled=true;
+  try{await post('/api/settings/storage-recheck',{});location.reload()}
+  catch(error){result.textContent=error.message;retryButton.disabled=false}
+ });
  const restoreButton=document.getElementById('storage-appdata-restore');
  if(restoreButton)restoreButton.addEventListener('click',async()=>{
   restoreButton.disabled=true;
