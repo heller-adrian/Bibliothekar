@@ -107,10 +107,10 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
     def api(path, **kwargs):
         return json.loads(request(path, **kwargs))
 
-    def wait_ready():
+    def wait_ready(expected=200):
         for attempt in range(90):
             try:
-                request("/healthz")
+                request("/healthz", expected=expected)
                 break
             except OSError:
                 if attempt == 89:
@@ -120,9 +120,10 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
     def login():
         api("/auth/login", method="POST", payload={"password": os.environ["ADOPTION_SMOKE_PASSWORD"]})
 
-    wait_ready()
+    wait_ready(expected=503 if method == "restore-appdata" else 200)
     login()
-    assert api("/api/health")["version"] == os.environ["ADOPTION_SMOKE_VERSION"]
+    if method != "restore-appdata":
+        assert api("/api/health")["version"] == os.environ["ADOPTION_SMOKE_VERSION"]
     def wait_for_write_admission():
         for _ in range(90):
             status = api("/api/settings/storage-health")
@@ -131,6 +132,25 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             assert startup_recovery_only(status["operation_health"]), status
             time.sleep(0.5)
         raise AssertionError("Storage write admission did not become ready")
+
+    if method == "restore-appdata":
+        status = api("/api/settings/storage-health")
+        roots = sorted(f"/appdata/{name}" for name in ("config", "database", "logs"))
+        assert sorted((issue['path'], issue['code']) for issue in status['issues']) == [
+            (path, 'identity_changed') for path in roots], status
+        assert b'id="storage-appdata-restore"' in request("/")
+        endpoint = "/api/settings/appdata-restore"
+        plan = api(endpoint)
+        assert plan['paths'] == roots and plan['libraries'] == ['main']
+        api(endpoint, method="POST", payload={"token": plan['token']}, expected=409)
+        response = api(endpoint, method="POST", payload={"token": plan['token'], "confirmation": "RESTORE MATCHING APPDATA"})
+        assert response['restored'], response
+        wait_for_write_admission()
+        assert request("/healthz")
+        assert api("/api/health")["version"] == os.environ["ADOPTION_SMOKE_VERSION"]
+        assert [event["status"] for event in api("/api/events/search")["events"]] == ["archived"]
+        assert b'legacy-adoption/history?library=main&amp;job=' in request("/legacy-adoption/history?library=main")
+        return
 
     if method == "resume-112-rc1":
         recorded = json.loads(Path(os.environ["ADOPTION_SMOKE_HANDOFF"]).read_text())
@@ -152,11 +172,16 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         assert b'id="bk-settings-dialog"' in request("/workspace")
         print("Prepared RC1 script resumed and registered after upgrade on native ZFS.")
         return
-    if method == "upgrade":
+    if method in {"upgrade", "upgrade-removable"}:
         assert b'id="bk-settings-dialog"' in request("/workspace")
         assert b'legacy-adoption/history?library=main&amp;job=' in request("/legacy-adoption/history?library=main")
         catalogue = api("/api/events/search")
         assert [event["status"] for event in catalogue["events"]] == ["archived"]
+        if method == "upgrade-removable":
+            assert api("/api/capabilities")["source_helper_enabled"]
+            assert b'id="bk-source-picker"' in request("/")
+            runtime = api("/api/health")["runtime"]
+            assert (runtime["uid"], runtime["gid"]) == (568, 568)
         return
     if method in {"profile-enabled", "profile-disabled"}:
         enabled = method == "profile-enabled"

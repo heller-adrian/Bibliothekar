@@ -1,4 +1,4 @@
-"""Bilingual storage recovery: rescan or explicit, audited replacement only."""
+"""Bilingual storage recovery and diagnostics."""
 from html import escape
 import json
 
@@ -10,6 +10,7 @@ def _phrase(en, de):
 
 
 def storage_warning_html(status):
+    from app.appdata_restore import candidates as appdata_restore_candidates
     from app.storage_replacement import replacement_candidates
     explanations = {
         'bootstrap_incomplete': ('Technical setup is incomplete. Check again to resume the verified startup.', 'Die technische Einrichtung ist unvollständig. Erneut prüfen setzt den verifizierten Start fort.'),
@@ -102,6 +103,13 @@ def storage_warning_html(status):
                 _phrase('Only use this when the original folder and its files cannot be recovered. Existing media records are retained as loss evidence. Missing copies can be imported again.',
                         'Nur verwenden, wenn sich der ursprüngliche Ordner und seine Dateien nicht wiederherstellen lassen. Medienhistorie bleibt als Verlustnachweis erhalten. Fehlende Kopien können erneut importiert werden.')+
                 '</p><ul>'+buttons+'</ul>')
+    restore = ''
+    if appdata_restore_candidates(status):
+        restore = ('<h3>'+_phrase('Restore matching AppData backup','Zugehörige AppData-Sicherung wiederherstellen')+'</h3><p>'+
+                   _phrase('Use this after restoring a complete backup of this installation with the app stopped. Bibliothekar verifies the existing workspace, catalogues and mounts before accepting the copied folder identities.',
+                           'Verwende dies, nachdem du bei gestoppter App eine vollständige Sicherung dieser Installation zurückgespielt hast. Bibliothekar prüft Workspace, Kataloge und Einbindungen, bevor die kopierten Ordner erneut gebunden werden.')+
+                   '</p><button type="button" id="storage-appdata-restore">'+
+                   _phrase('Check restored AppData','Wiederhergestellte AppData prüfen')+'</button>')
     state = status.get('state','UNAVAILABLE')
     state_text = _phrase('Storage state: ','Speicherzustand: ')+'<code>'+escape(state)+'</code>'
     token=status.get('setup_token') or ''
@@ -126,7 +134,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}li{margin:12px 0}code{font-size:
 <section id="storage-recovery-panel"><h2>'''+_phrase('Repair existing storage','Vorhandenen Speicher reparieren')+'''</h2>
 <p>'''+_phrase('Option 1: restore or rename the original folder and check again. No files or records are changed.',
              'Option 1: den ursprünglichen Ordner wiederherstellen oder umbenennen und erneut prüfen. Dateien und Nachweise bleiben unverändert.')+'''</p>
-'''+buttons+'''
+'''+buttons+restore+'''
 <p>'''+_phrase('The independent external archive is never automatically adopted or modified.',
              'Das unabhängige externe Archiv wird niemals automatisch übernommen oder verändert.')+'''</p></section>
 <button type="button" id="storage-diagnostics-open">'''+_phrase('Read-only recovery diagnosis','Wiederherstellungsdiagnose lesen')+'''</button>
@@ -185,6 +193,22 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere}li{margin:12px 0}code{font-size:
   finally{e.currentTarget.disabled=false}
  });
  document.getElementById('storage-retry').addEventListener('click',async e=>{e.currentTarget.disabled=true;try{await post('/api/settings/storage-recheck',{});location.reload()}catch(error){result.textContent=error.message;e.currentTarget.disabled=false}});
+ const restoreButton=document.getElementById('storage-appdata-restore');
+ if(restoreButton)restoreButton.addEventListener('click',async()=>{
+  restoreButton.disabled=true;
+  result.textContent=lang()==='de'?'AppData-Sicherung wird geprüft …':'Checking the AppData backup …';
+  try{
+   const path='/api/settings/appdata-restore',response=await fetch(path,{credentials:'same-origin',cache:'no-store'}),data=await response.json();
+   if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:'HTTP '+response.status);
+   const instruction=lang()==='de'?'Bestätige die vollständige Sicherung dieser Installation. Gib RESTORE MATCHING APPDATA ein.':'Confirm the complete backup of this installation. Type RESTORE MATCHING APPDATA.';
+   const confirmation=prompt(instruction+'\\n\\n'+data.paths.join('\\n')+'\\n\\n'+data.libraries.join(', '));
+   if(confirmation!=='RESTORE MATCHING APPDATA'){result.textContent='';return}
+   const applied=await post(path,{confirmation,token:data.token});
+   if(applied.storage_health.ready){location.reload();return}
+   result.textContent=lang()==='de'?'AppData wurde erneut gebunden. Lies die Wiederherstellungsdiagnose für den verbleibenden Startfehler.':'AppData was rebound. Read recovery diagnostics for the remaining startup error.';
+  }catch(error){result.textContent=error.message}
+  finally{restoreButton.disabled=false}
+ });
  const setup=document.getElementById('storage-initialize');
  if(setup)setup.addEventListener('click',async()=>{if(!confirm(lang()==='de'?'Geprüfte leere Installation neu einrichten?':'Initialize verified unused storage?'))return;
   setup.disabled=true;try{await post('/api/settings/storage-initialize',{confirmation:'SET UP AGAIN',token:'''+json.dumps(token)+'''});location.reload()}

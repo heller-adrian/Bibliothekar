@@ -23,9 +23,15 @@ The web application blocks direct removable device and folder requests when the 
 
 ## Optional local removable-media profile
 
-Administrators can add [the removable-media overlay](../compose.removable.yaml) for a Custom App under their own control. It explicitly uses a root supervisor with a privileged, container-local helper. The web process still runs as UID/GID 568. The helper verifies read-only mounts for both SD cards and USB drives. Keep the same application data and workspace when changing profiles and recreate the container to apply the new settings.
+Administrators can add [the removable-media overlay](../compose.removable.yaml) for a Custom App under their own control. It uses a root supervisor with a privileged, container-local helper. The web process runs as UID/GID 568. The helper verifies read-only mounts for both SD cards and USB drives. Existing 1.1.2 Custom Apps with `privileged: true` and `KAMERA_SOURCE_HELPER_ENABLED=true` can keep their deployment settings and change the image tag. The image defaults to UID/GID 0 for these installations. The standard Compose file selects UID/GID 568 explicitly and uses the same image. Keep the same application data and workspace when changing profiles and recreate the container to apply the new settings.
 
 The helper mounts its temporary filesystem inside the container. Its mount identity is checked separately from the persistent AppData directory. If an older installation only recorded the temporary mount, Bibliothekar qualifies the underlying directory on its first folder-only start. Unexpected contents or a replacement of an already registered directory keep affected operations blocked.
+
+## Restoring a copied AppData backup
+
+Stop Bibliothekar before restoring a complete, matching AppData backup. Keep the original workspace and mount paths, plus a separate copy of the pre-restore data, SQLite sidecars and operation records. A file-level restore can preserve catalogue bytes while assigning new inodes to `config`, `database` and `logs`.
+
+After restarting Bibliothekar, open **Repair options → Check restored AppData** in the storage recovery screen. Review the folders and libraries shown and confirm the matching backup. The confirmation is bound to the inspected data, library identities and unchanged mounts. Bibliothekar records the new identities and restarts verification. If the preview finds missing or inconsistent evidence, changed mounts or an unresolved write operation, use **Read-only recovery diagnosis** and preserve the original evidence.
 
 Physical reader and USB drive insertion, removal and repeated reinsertion are manual acceptance checks on supported hardware. The automated device responses and mount-policy fixtures are synthetic.
 

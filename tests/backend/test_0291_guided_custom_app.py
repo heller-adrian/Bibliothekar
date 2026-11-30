@@ -18,9 +18,9 @@ def test_0291_keeps_frozen_camera_core_and_bumps_only_deployment():
     assert tuple(map(int, main.DEPLOYMENT_VERSION.split("-", 1)[0].split("."))) >= (0, 29, 1)
 
 
-def test_0291_image_starts_single_container_supervisor_as_apps():
+def test_0291_image_retains_default_user_for_legacy_removable_deployments():
     dockerfile = (REPO_ROOT / "Dockerfile").read_text()
-    assert "USER 568:568" in dockerfile
+    assert "USER 0:0" in dockerfile
     assert 'CMD ["python", "-m", "app.container_supervisor"]' in dockerfile
     assert 'CMD ["uvicorn", "app.main:app"' not in dockerfile
 

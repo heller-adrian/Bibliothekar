@@ -150,6 +150,7 @@ jobs:
             "tests/backend/test_archive_inventory_views.py",
             "tests/backend/test_archive_inventory_scan.py",
             "tests/backend/test_source_profiles.py",
+            "tests/backend/test_appdata_restore.py",
             "tests/backend/test_rc2_xmp_family_matching.py",
             "tests/backend/test_rc2_xmp_raw_filename.py",
             "tests/backend/test_rc2_server_preparation.py",

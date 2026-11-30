@@ -1188,7 +1188,7 @@ async def library_context_middleware(request: Request, call_next):
     storage = inspect_storage(WORKSPACE_PATH,database=DATABASE_FILE)
     if request.method == "GET" and request.url.path == "/api/settings/recovery-diagnostics":
         return await call_next(request)
-    if request.url.path in {"/api/settings/storage-health", "/api/settings/storage-paths", "/api/settings/storage-recheck", "/api/settings/storage-initialize", "/api/settings/storage-replace", "/api/libraries"} and (request.url.path!='/api/libraries' or request.method=='GET'):
+    if request.url.path in {"/api/settings/storage-health", "/api/settings/storage-paths", "/api/settings/storage-recheck", "/api/settings/storage-initialize", "/api/settings/storage-replace", "/api/settings/appdata-restore", "/api/libraries"} and (request.url.path!='/api/libraries' or request.method=='GET'):
         return await call_next(request)
     if DATABASE_INITIALIZATION_ERROR and storage['ready']:
         storage = {**storage, 'ready':False, 'state':'UNAVAILABLE', 'operations_allowed':False, 'issues':[{'code':'source_inventory_conflict' if database_initialization_error_code(DATABASE_INITIALIZATION_ERROR)=='source_inventory_conflict' else 'startup_failed','path':str(WORKSPACE_PATH),'detail':DATABASE_INITIALIZATION_ERROR}]}
@@ -3599,6 +3599,32 @@ def api_replace_storage(payload: dict[str, Any]) -> dict[str, Any]:
                     'storage_health':api_storage_health()}
         return {**result, 'restart_required':False,
                 'storage_health':api_storage_health()}
+
+
+def _qualify_appdata_restore(**options):
+    import sqlite3
+    from app.appdata_restore import qualify
+    from app.legacy_adoption_paths import AdoptionError
+
+    try:
+        return qualify(WORKSPACE_PATH, DATABASE_FILE, REGISTRY_DATABASE_FILE, **options)
+    except (RootOperationError, AdoptionError, OSError, ValueError, sqlite3.Error) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.get("/api/settings/appdata-restore", tags=["Einstellungen"])
+def api_preview_appdata_restore() -> dict[str, Any]:
+    return _qualify_appdata_restore()
+
+
+@app.post("/api/settings/appdata-restore", tags=["Einstellungen"])
+def api_confirm_appdata_restore(payload: dict[str, Any]) -> dict[str, Any]:
+    with _STORAGE_RECHECK_LOCK:
+        result = _qualify_appdata_restore(
+            confirmation=str(payload.get('confirmation', '')), token=str(payload.get('token', '')),
+        )
+        startup_database()
+        return {**result, 'storage_health': api_storage_health()}
 
 
 @app.get("/api/settings/storage-paths", tags=["Einstellungen"])
@@ -14508,6 +14534,10 @@ async def adoption_access_middleware(request: Request, call_next):
     from app.legacy_adoption_paths import AdoptionError
 
     path = request.url.path
+    if path == "/api/settings/appdata-restore" and request.method in {"GET", "POST"}:
+        # The recovery handler checks pending setup/adoption under storage locks.
+        # Let it diagnose a copied registry before normal request admission.
+        return await call_next(request)
     read = request.method in {"GET", "HEAD", "OPTIONS"}
     if read and (path.startswith("/assets/") or path in {
         "/healthz", "/api/health", "/manifest.webmanifest", "/favicon.ico",

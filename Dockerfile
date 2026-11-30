@@ -55,9 +55,9 @@ RUN mkdir -p \
         /workspace \
         /sources/nas
 
-# The default profile runs the supervisor and web application as apps.
-# The optional removable-media profile explicitly overrides this user.
-USER 568:568
+# Keep existing privileged Custom Apps compatible with an image-only upgrade.
+# The standard Compose profile starts the entire container as UID/GID 568.
+USER 0:0
 
 EXPOSE 8080
 

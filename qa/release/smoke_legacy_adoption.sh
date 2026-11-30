@@ -44,15 +44,19 @@ if [[ -n "$previous_image" ]]; then
   if [[ "${4:-}" == rc113 ]]; then
     stable_112="ghcr.io/heller-adrian/bibliothekar@sha256:a62c29229192ec9eac433469d500ea57d4c8aebed974c5a3e0d89ba16439ad8a"
     docker pull "$stable_112"
-    methods+=(upgrade-112 catalog)
+    methods+=(upgrade-112 upgrade-112-removable catalog)
   fi
 fi
 
 start_container() {
   local -a extra=()
+  case "$method" in
+    upgrade-112) extra+=(--user 568:568 --cap-drop ALL -e KAMERA_SOURCE_HELPER_ENABLED=false) ;;
+    upgrade-112-removable) extra+=(--privileged -e KAMERA_SOURCE_HELPER_ENABLED=true) ;;
+  esac
   if [[ "$method" == catalog ]]; then
     if [[ "${2:-false}" == true ]]; then
-      extra+=(--user 0:0 --privileged -e KAMERA_SOURCE_HELPER_ENABLED=true)
+      extra+=(--privileged -e KAMERA_SOURCE_HELPER_ENABLED=true)
     else
       extra+=(--user 568:568 --cap-drop ALL -e KAMERA_SOURCE_HELPER_ENABLED=false)
     fi
@@ -69,6 +73,22 @@ start_container() {
     -e KAMERA_APPDATA=/appdata -e KAMERA_WORKSPACE=/workspace \
     -e KAMERA_POOL_PROBE=/workspace -e KAMERA_ARCHIVE_ROOT=/main-library \
     -e KAMERA_NAS_SOURCE_ROOT=/sources/nas "$1"
+}
+
+assert_removable_runtime() {
+  test "$(docker exec "$container" id -u)" = 0
+  docker exec "$container" python -c '
+import time, urllib.request
+for attempt in range(60):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8090/healthz", timeout=2) as response:
+            assert response.status == 200
+        break
+    except OSError:
+        if attempt == 59:
+            raise
+        time.sleep(0.5)
+'
 }
 
 for method in "${methods[@]}"; do
@@ -122,7 +142,7 @@ XML
     upgrade-rc22) initial_image="$previous_image"; previous_version=1.0.1 ;;
     upgrade-111) initial_image="$stable_111"; previous_version=1.1.1 ;;
     upgrade-112-rc1|upgrade-112-rc1-prepared) initial_image="$previous_rc1"; previous_version=1.1.2 ;;
-    upgrade-112) initial_image="$stable_112"; previous_version=1.1.2 ;;
+    upgrade-112|upgrade-112-removable) initial_image="$stable_112"; previous_version=1.1.2 ;;
     upgrade-100) initial_image="$stable_100" ;;
   esac
   container="$(start_container "$initial_image")"
@@ -143,16 +163,52 @@ XML
       upgrade-112-rc1) fixture=1.1.2-RC1 ;;
     esac
     echo "Upgrade from $fixture retained the registered archive, receipt and SHA-256 on native ZFS."
-  elif [[ "$method" == upgrade-112 ]]; then
+  elif [[ "$method" == upgrade-112 || "$method" == upgrade-112-removable ]]; then
+    if [[ "$method" == upgrade-112-removable ]]; then assert_removable_runtime; fi
     ADOPTION_SMOKE_XMP=0 ADOPTION_SMOKE_VERSION="$previous_version" python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" script
     find "$archive" -type f -print0 | sort -z | xargs -0 sha256sum > "$scratch/upgrade-archive.sha256"
     test -s "$scratch/upgrade-archive.sha256"
-    docker rm -f "$container" >/dev/null
+    docker stop "$container" >/dev/null
+    docker rm "$container" >/dev/null
+    mkdir "$install_root/appdata-backup"
+    for part in config database logs; do
+      sudo cp -a "$install_root/appdata/$part" "$install_root/appdata-backup/"
+    done
     container="$(start_container "$image")"
     python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade
     sha256sum --check "$scratch/upgrade-archive.sha256"
     echo "Upgrade from 1.1.2 retained the registered archive, receipt and SHA-256 on native ZFS."
-    python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" archive-inventory
+    if [[ "$method" == upgrade-112-removable ]]; then
+      assert_removable_runtime
+      python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade-removable
+      echo "Legacy privileged Custom App upgraded from 1.1.2 with the image default user on native ZFS."
+    fi
+    docker stop "$container" >/dev/null
+    docker rm "$container" >/dev/null
+    mkdir "$install_root/appdata-retained"
+    for part in config database logs; do
+      sudo mv "$install_root/appdata/$part" "$install_root/appdata-retained/"
+      sudo cp -a "$install_root/appdata-backup/$part" "$install_root/appdata/"
+    done
+    container="$(start_container "$image")"
+    if [[ "$method" == upgrade-112-removable ]]; then assert_removable_runtime; fi
+    python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" restore-appdata
+    sha256sum --check "$scratch/upgrade-archive.sha256"
+    echo "$method restored copied 1.1.2 AppData while preserving the registered archive and SHA-256."
+    docker stop "$container" >/dev/null
+    docker rm "$container" >/dev/null
+    container="$(start_container "$stable_112")"
+    if [[ "$method" == upgrade-112-removable ]]; then assert_removable_runtime; fi
+    ADOPTION_SMOKE_VERSION=1.1.2 python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade
+    sha256sum --check "$scratch/upgrade-archive.sha256"
+    if [[ "$method" == upgrade-112 ]]; then
+      echo "The folder-only profile reopened the existing catalogue after image rollback."
+      docker rm -f "$container" >/dev/null
+      container="$(start_container "$image")"
+      python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" archive-inventory
+    else
+      echo "The legacy privileged profile reopened its existing catalogue after image rollback."
+    fi
   elif [[ "$method" == upgrade-112-rc1-prepared ]]; then
     export ADOPTION_SMOKE_HANDOFF="$scratch/rc1-prepared.json"
     ADOPTION_SMOKE_PROTOCOL=historical ADOPTION_SMOKE_VERSION="$previous_version" \
@@ -187,18 +243,7 @@ assert all(not mounts[p]["RW"] for p in ("/sources/nas", "/sources/import", "/ma
     echo "Catalog profile used UID/GID 568, regular mounts and no removable source helper on native ZFS."
     docker rm -f "$container" >/dev/null
     container="$(start_container "$image" true)"
-    docker exec "$container" python -c '
-import time, urllib.error, urllib.request
-for attempt in range(60):
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:8090/healthz", timeout=2) as response:
-            assert response.status == 200
-        break
-    except OSError:
-        if attempt == 59:
-            raise
-        time.sleep(0.5)
-'
+    assert_removable_runtime
     python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" profile-enabled
     docker rm -f "$container" >/dev/null
     container="$(start_container "$image")"

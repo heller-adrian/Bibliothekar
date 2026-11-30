@@ -68,6 +68,11 @@ def run() -> int:
         )
         return 64
 
+    # Image-only folder installations also drop privileges before preparation.
+    # The catalog deployment starts non-root from its first process.
+    if not HELPER_ENABLED:
+        _drop_web_privileges()
+
     helper: subprocess.Popen[bytes] | None = None
     web: subprocess.Popen[bytes] | None = None
     stopping = False
