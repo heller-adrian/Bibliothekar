@@ -32,8 +32,29 @@ def startup_recovery_only(health):
     )
 
 
+def wait_for_write_admission(read_status, *, eligibility=None):
+    for _ in range(90):
+        # Read eligibility first so a newly started recovery is visible in the
+        # following status snapshot.
+        check = eligibility() if eligibility is not None else None
+        status = read_status()
+        operations = status["operation_health"]
+        assert status["ready"] is True and not status.get("startup_error"), status
+        assert startup_recovery_only(operations), status
+        if check is not None and not check["eligible"]:
+            assert check["blockers"] == [
+                "Schließe laufende Vorgänge oder offene Wiederherstellungen ab.",
+            ], check
+        elif (operations["writes_allowed"] and not operations["issues"]
+              and (check is None or not operations["reservations"])):
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"Storage write admission did not become ready: {status}; eligibility: {check}")
+
+
 def open_request(client, request, *, expected, recovery_status=None):
-    # These POSTs acquire the exclusive adoption lock before calling the endpoint.
+    # The server rejects these POSTs before executing the endpoint if its
+    # adoption lock or startup write fence is active.
     path = urllib.parse.urlsplit(request.full_url).path
     retry_busy = request.method == "POST" and (
         path in {"/api/libraries", "/api/setup/preferences/continue", "/api/setup/adoption",
@@ -55,8 +76,6 @@ def open_request(client, request, *, expected, recovery_status=None):
                 detail = {}
             transient = (error.code == 409 and isinstance(detail, dict)
                          and detail.get("code") == "legacy_adoption_busy")
-            if error.code == expected and not (retry_busy and transient):
-                return content.encode("utf-8")
             recovery = False
             if recovery_status and error.code == 409 and isinstance(detail, dict):
                 message = detail.get("detail")
@@ -69,7 +88,10 @@ def open_request(client, request, *, expected, recovery_status=None):
                 elif isinstance(message, str):
                     recovery = (message.startswith("operation_recovery_required:")
                                 and "'phase': 'recovery_in_progress', 'scope': 'workspace'" in message)
-            if not ((retry_busy and transient) or recovery) or attempt == attempts - 1:
+            retry = (retry_busy and transient) or recovery
+            if error.code == expected and not retry:
+                return content.encode("utf-8")
+            if not retry or attempt == attempts - 1:
                 raise AssertionError(
                     f"{request.method} {request.full_url}: HTTP {error.code}: {content}"
                 ) from error
@@ -77,7 +99,7 @@ def open_request(client, request, *, expected, recovery_status=None):
                 status = recovery_status()
                 assert (status["ready"] is True and not status.get("startup_error")
                         and startup_recovery_only(status["operation_health"])), status
-                print("Repeated finalization is waiting for startup write admission.", flush=True)
+                print(f"{request.method} {request.selector} is waiting for startup write admission.", flush=True)
             else:
                 print(f"{request.method} {request.selector} is waiting for the adoption lock.", flush=True)
             time.sleep(0.25)
@@ -92,7 +114,7 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
     cookies = http.cookiejar.CookieJar()
     client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
 
-    def request(path, *, method="GET", payload=None, expected=200, repeat_finalize=False):
+    def request(path, *, method="GET", payload=None, expected=200, wait_for_startup=False):
         headers = {"Origin": base}
         if method != "GET":
             csrf = next((cookie.value for cookie in cookies if cookie.name == "bibliothekar_csrf"), "")
@@ -101,11 +123,14 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         return open_request(
             client, urllib.request.Request(base + path, body, headers, method=method),
             expected=expected,
-            recovery_status=(lambda: api("/api/settings/storage-health")) if repeat_finalize else None,
+            recovery_status=read_storage_status if wait_for_startup else None,
         )
 
     def api(path, **kwargs):
         return json.loads(request(path, **kwargs))
+
+    def read_storage_status():
+        return api("/api/settings/storage-health")
 
     def wait_ready(expected=200):
         for attempt in range(90):
@@ -124,14 +149,6 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
     login()
     if method != "restore-appdata":
         assert api("/api/health")["version"] == os.environ["ADOPTION_SMOKE_VERSION"]
-    def wait_for_write_admission():
-        for _ in range(90):
-            status = api("/api/settings/storage-health")
-            if status["ready"] and status["operation_health"]["writes_allowed"]:
-                return
-            assert startup_recovery_only(status["operation_health"]), status
-            time.sleep(0.5)
-        raise AssertionError("Storage write admission did not become ready")
 
     if method == "restore-appdata":
         status = api("/api/settings/storage-health")
@@ -145,7 +162,7 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         api(endpoint, method="POST", payload={"token": plan['token']}, expected=409)
         response = api(endpoint, method="POST", payload={"token": plan['token'], "confirmation": "RESTORE MATCHING APPDATA"})
         assert response['restored'], response
-        wait_for_write_admission()
+        wait_for_write_admission(read_storage_status)
         assert request("/healthz")
         assert api("/api/health")["version"] == os.environ["ADOPTION_SMOKE_VERSION"]
         assert [event["status"] for event in api("/api/events/search")["events"]] == ["archived"]
@@ -214,7 +231,7 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             fixture.truncate(2 << 30)
         stamp = outside.stat()
 
-        wait_for_write_admission()
+        wait_for_write_admission(read_storage_status)
         queued = api(endpoint, method="POST", expected=202)
         job_id = queued["id"]
         assert api(endpoint, method="POST", expected=202)["id"] == job_id
@@ -296,7 +313,7 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             assert not api("/api/source-devices", expected=409).get("devices")
             api("/api/source-devices/mount", method="POST", payload={}, expected=409)
             api("/api/source-devices/unmount", method="POST", payload={}, expected=409)
-            wait_for_write_admission()
+            wait_for_write_admission(read_storage_status)
             second = api("/api/libraries", method="POST", expected=201, payload={
                 "display_name": "Second smoke library", "archive_root": "/second-library",
             })["library"]
@@ -331,7 +348,7 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             base = address()
             wait_ready()
             login()
-            wait_for_write_admission()
+            wait_for_write_admission(read_storage_status)
             assert len(api("/api/libraries")["libraries"]) == 2
             import_source("nas", "first", duplicate=True)
             import_source("saved", "backup")
@@ -394,7 +411,8 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         duplicate_files = 2 if existing_event else 0
         assert len(originals) == 2 + duplicate_files
         route = "/api/legacy-adoption/jobs" + ("?mode=library" if existing_event else "")
-        job_id = api(route, method="POST", expected=201, payload={"root": "nas", "relative": relative})["id"]
+        job_id = api(route, method="POST", expected=201, payload={"root": "nas", "relative": relative},
+                     wait_for_startup=existing_event is not None)["id"]
         job = "/api/legacy-adoption/jobs/" + job_id
         api(job + "/scan", method="POST", expected=202)
         for attempt in range(60):
@@ -532,12 +550,13 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             return event, moves
         assert api(job + "/finalize", method="POST", payload=command)["state"] == "completed"
         assert api(job + "/finalize", method="POST", payload=command,
-                   repeat_finalize=True)["state"] == "completed"
+                   wait_for_startup=True)["state"] == "completed"
         assert b'id="bk-settings-dialog"' in request("/workspace")
         receipt = request(f"/legacy-adoption/history?library=main&job={job_id}")
         assert b"Bestands" in receipt and b"SHA-256" in receipt
         assert f"&amp;event={event['id']}".encode() in receipt
-        assert api("/api/legacy-adoption/jobs", method="POST", expected=409, payload={"root": "nas"})[
+        assert api("/api/legacy-adoption/jobs", method="POST", expected=409, payload={"root": "nas"},
+                   wait_for_startup=True)[
             "code"
         ] == "legacy_adoption_inactive"
         return event, moves
@@ -565,7 +584,8 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             name = "duplicate" + Path(item["target"]).suffix
             duplicates[name] = (archive / item["target_path"]).read_bytes()
             (later / name).write_bytes(duplicates[name])
-        assert api("/api/legacy-adoption/eligibility")["eligible"]
+        wait_for_write_admission(read_storage_status,
+                                 eligibility=lambda: api("/api/legacy-adoption/eligibility"))
         adopt("script", "later", existing_event=event)
         assert {path.name: path.read_bytes() for path in later.iterdir()} == duplicates
         assert all(hashlib.sha256((archive / path).read_bytes()).hexdigest() == digest

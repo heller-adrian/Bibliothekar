@@ -1776,6 +1776,77 @@ def test_adoption_reads_actual_read_only_archive(inventory, monkeypatch):
 
 
 
+@pytest.mark.parametrize("phase", ["startup", "startup_finished", "storage", "orphan", "archive_change", "timeout"])
+def test_container_later_adoption_waits_for_startup_without_waiving_blockers(monkeypatch, phase):
+    from qa.release import smoke_legacy_adoption as probe
+
+    blocked = {"eligible": False, "blockers": [
+        "Schließe laufende Vorgänge oder offene Wiederherstellungen ab.",
+    ]}
+    ready = {"ready": True, "operation_health": {"writes_allowed": True, "issues": [], "reservations": []}}
+    recovery = {"ready": True, "operation_health": {
+        "writes_allowed": False,
+        "issues": [{"phase": "recovery_in_progress", "scope": "workspace"}], "reservations": [],
+    }}
+    first_status = {
+        "startup_finished": ready,
+        "storage": {**recovery, "ready": False},
+        "orphan": {"ready": True, "operation_health": {
+            **recovery["operation_health"], "reservations": [{"live": False}],
+        }},
+    }.get(phase, recovery)
+    first_check = ({"eligible": False, "blockers": ["Schließe offene Archivänderungen ab."]}
+                   if phase == "archive_change" else blocked)
+    checks = iter([first_check, {"eligible": True, "blockers": []}])
+    statuses = iter([first_status, ready])
+    waits = []
+    monkeypatch.setattr(probe.time, "sleep", waits.append)
+    if phase in {"startup", "startup_finished"}:
+        probe.wait_for_write_admission(lambda: next(statuses), eligibility=lambda: next(checks))
+        assert waits == [0.5]
+    elif phase == "timeout":
+        with pytest.raises(AssertionError, match="Storage write admission did not become ready"):
+            probe.wait_for_write_admission(lambda: recovery, eligibility=lambda: blocked)
+        assert waits == [0.5] * 90
+    else:
+        with pytest.raises(AssertionError):
+            probe.wait_for_write_admission(lambda: next(statuses), eligibility=lambda: next(checks))
+        assert not waits
+
+
+@pytest.mark.parametrize(("suffix", "expected"), [("", 409), ("?mode=library", 201)])
+def test_container_probe_waits_for_startup_before_accepting_job_response(monkeypatch, suffix, expected):
+    from io import BytesIO
+    import json
+    import urllib.error
+    import urllib.request
+    from qa.release import smoke_legacy_adoption as probe
+
+    operations = {"writes_allowed": False, "reservations": [],
+                  "issues": [{"phase": "recovery_in_progress", "scope": "workspace"}]}
+    transient = {"detail": "operation_recovery_required", "storage_state": "READY", "operations": operations}
+    result = {"code": "legacy_adoption_inactive"} if expected == 409 else {"id": "new-job"}
+    responses = iter([(409, transient), (expected, result)])
+    waits = []
+    monkeypatch.setattr(probe.time, "sleep", waits.append)
+
+    class Client:
+        def open(self, request, timeout):
+            status, payload = next(responses)
+            body = BytesIO(json.dumps(payload).encode())
+            if status == 409:
+                raise urllib.error.HTTPError(request.full_url, status, "Conflict", {}, body)
+            body.status = status
+            return body
+
+    request = urllib.request.Request("http://127.0.0.1/api/legacy-adoption/jobs" + suffix,
+                                     data=b"{}", method="POST")
+    assert json.loads(probe.open_request(Client(), request, expected=expected, recovery_status=lambda: {
+        "ready": True, "operation_health": operations,
+    })) == result
+    assert waits == [0.25]
+
+
 @pytest.mark.parametrize("path,code,expected,attempts", [
     ("/api/libraries", "legacy_adoption_busy", 201, 2),
     ("/api/setup/adoption", "legacy_adoption_busy", 200, 2),
