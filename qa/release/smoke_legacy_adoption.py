@@ -608,6 +608,10 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         return
     event, moves = adopt(method, "first")
     if current_contract and method == "script" and os.environ.get("ADOPTION_SMOKE_XMP") == "1":
+        subprocess.run(["docker", "restart", container], check=True)
+        base = address()
+        wait_ready()
+        login()
         wait_for_write_admission(read_storage_status)
         [original] = archive.glob(".bibliothekar-adoption-*/original-xmp-*.xmp")
         digest = hashlib.sha256(original.read_bytes()).hexdigest()

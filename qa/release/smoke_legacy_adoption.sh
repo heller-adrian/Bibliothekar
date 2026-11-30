@@ -177,6 +177,10 @@ XML
     if [[ "$method" == *-removable ]]; then assert_removable_runtime; fi
     ADOPTION_SMOKE_XMP=0 ADOPTION_SMOKE_VERSION="$previous_version" python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" script
     if [[ "$method" == upgrade-113-rc3* ]]; then
+      # On RC3, deferred startup can fence SQLite between write admission
+      # and the first scan transaction just after adoption registration.
+      # Start the baseline scan from a fully initialized installation.
+      docker restart "$container" >/dev/null
       ADOPTION_SMOKE_VERSION="$previous_version" python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" archive-inventory-rc3-baseline
     fi
     find "$archive" -type f -print0 | sort -z | xargs -0 sha256sum > "$scratch/upgrade-archive.sha256"
