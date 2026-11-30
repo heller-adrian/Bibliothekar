@@ -170,10 +170,11 @@ XML
     test -s "$scratch/upgrade-archive.sha256"
     docker stop "$container" >/dev/null
     docker rm "$container" >/dev/null
-    mkdir "$install_root/appdata-backup"
-    for part in config database logs; do
-      sudo cp -a "$install_root/appdata/$part" "$install_root/appdata-backup/"
-    done
+    container=""
+    # The install directory is 0750 and owned by the synthetic web UID. The
+    # runner saves the complete, stopped installation as an administrator.
+    sudo install -d -m 0700 "$install_root/appdata-backup"
+    sudo cp -a "$install_root/appdata/." "$install_root/appdata-backup/"
     container="$(start_container "$image")"
     python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade
     sha256sum --check "$scratch/upgrade-archive.sha256"
@@ -185,7 +186,9 @@ XML
     fi
     docker stop "$container" >/dev/null
     docker rm "$container" >/dev/null
-    mkdir "$install_root/appdata-retained"
+    container=""
+    sudo cmp "$install_root/appdata-backup/instance.json" "$install_root/appdata/instance.json"
+    sudo install -d -m 0700 "$install_root/appdata-retained"
     for part in config database logs; do
       sudo mv "$install_root/appdata/$part" "$install_root/appdata-retained/"
       sudo cp -a "$install_root/appdata-backup/$part" "$install_root/appdata/"
