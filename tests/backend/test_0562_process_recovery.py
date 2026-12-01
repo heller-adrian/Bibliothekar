@@ -743,3 +743,109 @@ def test_0562_sqlite_read_counterprobe(tmp_path,round,monkeypatch):
     # original negative archive case without claiming an unproven root cause.
     monkeypatch.setenv("AUDIT_LABEL", "sqlite-counterprobe-"+str(round))
     test_ssd_recovery_blocks_changed_archive(tmp_path)
+
+
+def terminal_import(tmp_path, name):
+    evidence, case, data = new_case(tmp_path, 'import', name)
+    with closing(sqlite3.connect(case / 'kamera.sqlite3')) as connection, connection:
+        connection.execute("UPDATE jobs SET state='failed',stage='staging_retained' WHERE id='J'")
+    staging = case / 'workspace' / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    staging.mkdir(parents=True)
+    return evidence, case, data, staging
+
+
+@pytest.mark.parametrize('relative', ['workspace/SD-Kartensicherungen/.incoming/J/copy.JPG',
+                                     'logs/backups/J/move-journal.json'])
+def test_0562_discard_refusal_leaves_no_write_fence(tmp_path, relative):
+    evidence, case, _, _ = terminal_import(tmp_path, 'discard-refusal-' + Path(relative).name)
+    retained = case / relative
+    retained.parent.mkdir(parents=True, exist_ok=True)
+    retained.write_bytes(b'synthetic retained evidence')
+    history = invoke(case, 'discard_history', 'none', evidence / 'history')
+    [job] = history['result']['result']['jobs']
+    assert job['import_discard_blocked'] is True
+    assert job['import_recovery_available'] is (retained.suffix == '.json')
+    for number in (1, 2):
+        response = invoke(case, 'discard_request', 'none', evidence / f'refusal-{number}')
+        assert response['result']['result']['status_code'] == 409, response
+        assert 'import_recovery_required' in response['result']['result']['detail']
+    assert not list(case.rglob('operation-*.json'))
+    restarted = invoke(case, 'startup', 'none', evidence / 'restart')
+    assert restarted['result']['result']['operation_health']['writes_allowed'] is True
+    assert retained.read_bytes() == b'synthetic retained evidence'
+
+
+@pytest.fixture
+def discard_recovery_workspace(tmp_path, monkeypatch):
+    zfs = os.environ.get('ADOPTION_ZFS_ROOT')
+    if not zfs:
+        yield tmp_path
+        return
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(prefix='discard-recovery-', dir=zfs) as root:
+        monkeypatch.setenv('AUDIT_SCRATCH', root)
+        yield Path(root)
+
+
+def test_0562_legacy_discard_fence_recovers_without_touching_import(discard_recovery_workspace):
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'legacy-discard-fence')
+    cancelled = invoke(case, 'cancel_during_source_manifest', 'none', evidence / 'cancel')
+    assert cancelled['returncode'] == 0, cancelled
+    assert cancelled['result']['result']['stage'] == 'staging_retained', cancelled
+    staging = case / 'workspace' / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    [retained] = staging.rglob('status.json')
+    retained_digest = hash_file(retained)
+    before = snapshot(case, evidence / 'before-discard.json')
+    legacy = invoke(case, 'discard_legacy_refusal', 'none', evidence / 'legacy')
+    assert 'legacy refusal' in legacy['result']['error']
+    [pending] = list(case.rglob('operation-*.json'))
+    original_record = json.loads(pending.read_text())
+    invoke(case, 'startup', 'discard.refusal-receipt', evidence / 'recovery-kill', kill=True)
+    assert json.loads(pending.read_text()) == original_record
+    assert list(case.rglob('import-cleanup-refused-*.json'))
+    for number in (1, 2):
+        restarted = invoke(case, 'startup', 'none', evidence / f'restart-{number}')
+        assert restarted['result']['result']['operation_health']['writes_allowed'] is True, restarted
+    assert not pending.exists()
+    [receipt] = list(case.rglob('import-cleanup-refused-*.json'))
+    assert json.loads(receipt.read_text())['reservation'] == original_record
+    after = snapshot(case, evidence / 'after-discard.json')
+    checks_sql(after)
+    assert business_rows(before) == business_rows(after)
+    [before_job] = db_rows(before, 'jobs')
+    [after_job] = db_rows(after, 'jobs')
+    # Normal startup backfills the central work path for older import jobs.
+    assert before_job['working_path'] in (None, str(staging.parent.parent))
+    assert after_job == {**before_job, 'working_path': str(staging.parent.parent)}
+    assert hash_file(retained) == retained_digest
+    for name, digest in data['expected'].items():
+        assert hash_file(case / 'card' / name) == digest
+
+
+def test_0562_discard_interrupted_during_mutation_keeps_write_fence(tmp_path):
+    evidence, case, data, staging = terminal_import(tmp_path, 'partial-discard-fence')
+    invoke(case, 'discard_interrupted', 'discard.before-catalogue', evidence / 'kill', kill=True)
+    assert not staging.exists()
+    [pending] = list(case.rglob('operation-*.json'))
+    assert json.loads(pending.read_text())['ids']['function'] == 'app.main._try_discard_terminal_import_job'
+    staging.mkdir()
+    retained = staging / 'unexpected.JPG'
+    retained.write_bytes(b'late file is not proof of an earlier refusal')
+    restarted = invoke(case, 'startup', 'none', evidence / 'restart')
+    assert retained.read_bytes() == b'late file is not proof of an earlier refusal'
+    assert_preserved_write_fence(case, evidence, restarted, 'import_cleanup')
+    assert not list(case.rglob('import-cleanup-refused-*.json'))
+
+
+def test_0562_discard_empty_import_completes(tmp_path):
+    evidence, case, data, staging = terminal_import(tmp_path, 'empty-discard')
+    (staging / 'Original' / 'empty').mkdir(parents=True)
+    response = invoke(case, 'discard_request', 'none', evidence / 'removed')
+    assert response['result']['result']['deleted'] is True, response
+    assert not staging.exists()
+    assert not list(case.rglob('operation-*.json'))
+    after = snapshot(case, evidence / 'after-discard.json')
+    checks_sql(after)
+    assert not db_rows(after, 'jobs')
+    for name, digest in data['expected'].items():
+        assert hash_file(case / 'card' / name) == digest

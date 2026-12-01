@@ -554,7 +554,11 @@ try:
         data=json.loads((case/'case.json').read_text());configure_fixture(data);instrument(data['kind'])
         if boundary.startswith('r1.') or action in {'r1_conflict','r1_owned'}:r1_instrument()
         if boundary in {'import.copy_chunk','import.hash_chunk','import.in_tx','restore.db1'}:sys.settrace(trace_probe)
-        if action=='startup':result=startup()
+        if action=='startup':
+            if boundary=='discard.refusal-receipt':
+                from app import root_operations as ro
+                hook(ro,'_write',boundary,predicate=lambda p,*a,**k: p.name.startswith('import-cleanup-refused-'))
+            result=startup()
         elif action=='fence_probe':
             # No media mutation and no SQL row change: prove that the real
             # admission/authorizer rejects the threatened resource in a fresh
@@ -596,6 +600,35 @@ try:
             from app.metadata_correction import get_metadata_correction
             result=main._sync_completed_library_metadata_correction(resolve_library_context(REG,'main'),get_metadata_correction(DB,data['task']))
         elif action=='discard':result=main._discard_terminal_import_job('J')
+        elif action=='discard_request':
+            from fastapi import HTTPException
+            try:
+                result=main.api_discard_terminal_import('J')
+            except HTTPException as error:
+                result={'status_code':error.status_code,'detail':error.detail}
+        elif action=='discard_history':result=main.api_import_history()
+        elif action=='cancel_during_source_manifest':
+            from app import folder_import
+            source_manifest=folder_import.source_manifest
+            def cancel_manifest(*args, **kwargs):
+                main._request_import_cancel('J')
+                return source_manifest(*args, **kwargs)
+            folder_import.source_manifest=cancel_manifest
+            operate(data['kind'])
+            result=get_job(DB, 'J')
+        elif action=='discard_legacy_refusal':
+            from app import import_cleanup, root_operations as ro
+            def legacy_refusal(job_id):
+                staging=storage_paths(WS)['backup_root']/'.incoming'/job_id
+                assert import_cleanup.discard_blocker(DB,staging,case/'logs/backups'/job_id,job_id)=='retained_staging'
+                raise ValueError('import_recovery_required: legacy refusal')
+            legacy_refusal.__module__=main.__name__
+            legacy_refusal.__qualname__='_discard_terminal_import_job'
+            legacy=ro.protect(kind='import_cleanup',context_provider=lambda _: main._root_request_context())(legacy_refusal)
+            result=legacy('J')
+        elif action=='discard_interrupted':
+            hook(main,'_clear_import_cancel','discard.before-catalogue',when='before')
+            result=main._discard_terminal_import_job('J')
         elif action=='manual_recover':
             from app.sort_apply import mark_incomplete_sort_runs_interrupted,recover_interrupted_sort_runs
             mark_incomplete_sort_runs_interrupted(DB);result=recover_interrupted_sort_runs(DB)

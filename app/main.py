@@ -39,6 +39,7 @@ from app import view_cache
 from app.legacy_adoption_mode import (
     active_adoption, adoption_access, pending_initial_setup, initial_preferences_required,
 )
+from app.operation_scopes import register as _register_operation_scope
 from app.root_operations import RootOperationBusy, RootOperationError, protect, reserve, mutate, assert_workspace_startable, _identity, generation, admission
 from app import background_mutation_cancel as cancel_queue
 from app.background_activity import current_activity, clear_finished_activity
@@ -906,78 +907,52 @@ def _remove_cancelled_import_job(job_id: str) -> None:
         pass
 
 
-@protect(kind='import_cleanup', context_provider=lambda a: _root_request_context(), error_type=ValueError)
 def _discard_terminal_import_job(job_id: str) -> dict[str, int]:
+    result = _try_discard_terminal_import_job(job_id)
+    refusal = result.get("refusal")
+    if refusal:
+        raise ValueError(refusal)
+    return {"deleted_file_count": result["deleted_file_count"]}
+
+
+# Installed RC4/RC5 builds reserved the caller under its original name.
+# Give new cleanup attempts their own identity, even after a process crash.
+_register_operation_scope(_discard_terminal_import_job, 'import_cleanup')
+
+
+@protect(kind='import_cleanup', context_provider=lambda a: _root_request_context(), error_type=ValueError)
+def _try_discard_terminal_import_job(job_id: str) -> dict[str, int | str]:
     """Remove a failed/interrupted folder import and safe remnants.
 
     Restart recovery already turns running jobs into interrupted jobs. This
     cleanup is limited to terminal incomplete imports so it cannot race a live
     worker or erase a completed provenance record.
     """
+    from app.import_cleanup import discard_blocker, remove_empty_staging, valid_job_id
+
+    if not valid_job_id(job_id):
+        return {"refusal": "Ungültige Importkennung."}
     job = get_job(DATABASE_FILE, job_id)
     if job is None:
-        raise ValueError("Import wurde nicht gefunden.")
-    if (
-        str(job.get("kind") or "") != "sd_import"
-        or str(job.get("operation") or "") != "folder_import"
-    ):
-        raise ValueError("Nur Kamera-/Ordnerimporte können entfernt werden.")
-
-    state = str(job.get("state") or "")
+        return {"refusal": "Import wurde nicht gefunden."}
+    if job.get("kind") != "sd_import" or job.get("operation") != "folder_import":
+        return {"refusal": "Nur Kamera-/Ordnerimporte können entfernt werden."}
+    state = job.get("state")
     if state not in {"failed", "interrupted"}:
-        raise ValueError(
-            "Nur fehlgeschlagene oder unterbrochene Importe können entfernt werden."
-        )
+        return {"refusal": "Nur fehlgeschlagene oder unterbrochene Importe können entfernt werden."}
 
-    central_root = workspace_backup_root(WORKSPACE_PATH).resolve(strict=False)
-    if (central_root/'.incoming'/job_id/'move-journal.json').exists():
-        raise ValueError('import_recovery_required: Review the retained backup and resume the original import; no catalogue or source history was removed.')
-    removed_files = 0
+    central_root = storage_paths(WORKSPACE_PATH)["backup_root"]
+    staging = central_root / ".incoming" / job_id
+    protocol = LOG_PATH / "backups" / job_id
+    if discard_blocker(DATABASE_FILE, staging, protocol, job_id):
+        # Returning an expected refusal releases the reservation with the
+        # normal root checks. Exceptions after the first write remain fenced.
+        return {"refusal": "import_recovery_required: Importdaten bleiben zur Prüfung erhalten."}
 
-    with database_connection(DATABASE_FILE) as connection:
-        rows = connection.execute(
-            """
-            SELECT
-                original_relative_path,
-                current_root_kind,
-                current_relative_path,
-                size_bytes,
-                COALESCE(NULLIF(sha256_current, ''), sha256_original) AS sha256
-            FROM files
-            WHERE job_id = ?
-            ORDER BY id
-            """,
-            (job_id,),
-        ).fetchall()
-
-    from app.folder_import import discard_import_moves
-    def verify_candidate(candidate: Path, expected_size: int, expected_sha: str) -> None:
-        if not expected_sha or candidate.stat().st_size != expected_size:
-            raise ValueError("Dateigröße oder Prüfsumme fehlt bzw. weicht ab: " + str(candidate))
-        if sha256_file(candidate) != expected_sha:
-            raise ValueError("SHA-256 stimmt beim Bereinigen nicht mehr: " + str(candidate))
-
-    if rows or any(p.is_file() or p.is_symlink() for p in (central_root/'.incoming'/job_id).rglob('*')):
-        raise ValueError('import_recovery_required: Staged files and catalogue history remain intact. Review the original import; missing ownership evidence blocks automatic cleanup.')
-    removed_files = 0
-
-    incoming = (central_root / ".incoming" / job_id).resolve(strict=False)
-    try:
-        incoming.relative_to(central_root)
-    except ValueError as error:
-        raise ValueError("Unsicherer temporärer Importpfad.") from error
-    if incoming.exists():
-        for directory in sorted((p for p in incoming.rglob("*") if p.is_dir() and not p.is_symlink()),key=lambda p:len(p.parts),reverse=True):
-            directory.rmdir()
-        incoming.rmdir()
-    try:
-        incoming.parent.rmdir()
-    except OSError:
-        pass
-
+    remove_empty_staging(staging)
     _clear_import_cancel(job_id)
     _remove_cancelled_import_job(job_id)
-    return {"deleted_file_count": removed_files}
+    return {"deleted_file_count": 0}
 
 
 def _thumbnail_path(
@@ -5329,11 +5304,17 @@ def api_import_history(
             except Exception as error:
                 item["backup_delete_reason"] = str(error)
         rows.append(item)
+    from app.import_cleanup import discard_blocker, valid_job_id
+    central_root = storage_paths(WORKSPACE_PATH)["backup_root"]
     for item in rows:
-        ident=str(item.get('id') or '')
-        item['import_recovery_available'] = bool(item.get('operation')=='folder_import' and item.get('state') in {'failed','interrupted'} and (
-            (workspace_backup_root(WORKSPACE_PATH)/'.incoming'/ident/'move-journal.json').is_file()
-            or (LOG_PATH/'backups'/ident/'move-journal.json').is_file()))
+        if item.get('operation') != 'folder_import' or item.get('state') not in {'failed', 'interrupted'}:
+            continue
+        ident = str(item.get('id') or '')
+        staging = central_root / '.incoming' / ident
+        protocol = LOG_PATH / 'backups' / ident
+        item['import_discard_blocked'] = bool(discard_blocker(DATABASE_FILE, staging, protocol, ident))
+        item['import_recovery_available'] = valid_job_id(ident) and (
+            (staging / 'move-journal.json').is_file() or (protocol / 'move-journal.json').is_file())
     return {"jobs": rows, "total": total, "has_more": offset + len(rows) < total}
 
 
@@ -12775,7 +12756,9 @@ def index() -> str:
             ${removableInterrupted
               ? (job.import_recovery_available
                 ? `<button type="button" data-review-import="${escapeHtml(jobId)}">Import prüfen und fortsetzen</button><button type="button" data-retain-import="${escapeHtml(jobId)}">Staging behalten und Auftrag schließen</button>`
-                : `<button class="danger" type="button" data-discard-import="${escapeHtml(jobId)}">Import entfernen</button>`)
+                : job.import_discard_blocked
+                  ? `<span class="muted">${document.documentElement.lang === "de" ? "Importdaten bleiben zur Prüfung erhalten." : "Import data is retained for review."}</span>`
+                  : `<button class="danger" type="button" data-discard-import="${escapeHtml(jobId)}">Import entfernen</button>`)
               : ""}
             ${completedBackup
               ? `<button class="danger" type="button"

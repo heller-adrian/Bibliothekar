@@ -226,10 +226,18 @@ def recover_known_before_startup(workspace,registry,logs,*,database=None):
     from app.observation_recovery import recover
     recover(workspace)
     if database is not None:
+        reservations = inspect(workspace)['reservations']
+        if len(reservations) == 1:
+            record = reservations[0]
+            from app.import_cleanup import DISCARD_FUNCTION, recover_refused_discard
+            if (not record['live'] and record['qualified'] and record['kind'] == 'import_cleanup'
+                    and record['ids'].get('function') == DISCARD_FUNCTION):
+                if recover_refused_discard(workspace, registry, logs, database, record):
+                    reservations = []
         # Only a uniquely identified abandoned original import may change its
         # SQL status to interrupted. Proof is checked against the actual
         # published/staged media first; F14 and the source journal stay intact.
-        pending=[r for r in inspect(workspace)['reservations'] if not r['live']]
+        pending=[r for r in reservations if not r['live']]
         if (len(pending)==1 and pending[0].get('kind')=='import'
             and pending[0].get('ids',{}).get('function')=='app.main.process_claimed_job'):
             from app.import_recovery import pending_reservations
