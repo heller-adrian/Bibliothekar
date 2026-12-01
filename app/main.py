@@ -12680,6 +12680,9 @@ def index() -> str:
         stageProgressPercent(job);
       const stageCode = String(job.stage_progress_stage || job.stage || "starting");
       const stageLabel = window.BibliothekarI18n?.t?.(stageLabels[stageCode] || stateLabels[stageCode] || stageCode) ?? stageCode;
+      const copyCount = job.stage_progress_total > 0
+        ? Number(job.stage_progress_current || 0) + " / " + Number(job.stage_progress_total)
+        : "—";
       const cancelAgeMs = job.cancel_requested_at
         ? Date.now() - backendTimestampMs(job.cancel_requested_at) : 0;
       const mayForceCancel = Boolean(
@@ -12808,11 +12811,9 @@ def index() -> str:
               <div class="progress-row">
                 <div class="progress-caption">
                   <span>Aktuelle Phase</span>
-                  <span class="bk-stage-value">${stageCode === "duplicate_check"
-                    ? (job.stage_progress_total > 0
-                      ? Number(job.stage_progress_current || 0) + " / " + Number(job.stage_progress_total)
-                      : "—")
-                    : stagePercent + " %"}</span>
+                  ${stageCode === "duplicate_check"
+                    ? `<span class="bk-stage-value">${copyCount}</span>`
+                    : `<span class="bk-stage-value">${stagePercent} %</span>`}
                 </div>
                 <div class="progress stage-progress" role="progressbar"
                   aria-label="${escapeHtml(stageLabel)}" aria-valuenow="${stagePercent}" aria-valuemin="0" aria-valuemax="100">
