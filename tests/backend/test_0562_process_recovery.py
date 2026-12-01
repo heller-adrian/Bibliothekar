@@ -590,7 +590,8 @@ def test_metadata_projection_partial_commit_sigkill(tmp_path):
 def new_case(tmp_path,kind,name):
     evidence=OUT/os.environ['AUDIT_LABEL']/name;evidence.mkdir(parents=True)
     case=tmp_path/'case';case.mkdir()
-    assert invoke(case,'seed',kind,evidence/'seed')['returncode']==0
+    seeded = invoke(case, 'seed', kind, evidence / 'seed')
+    assert seeded['returncode'] == 0, (evidence / 'seed' / 'process.log').read_text()[-5000:]
     data=json.loads((case/'case.json').read_text())
     snapshot(case,evidence/'before.json')
     return evidence,case,data
@@ -782,9 +783,11 @@ def discard_recovery_workspace(tmp_path, monkeypatch):
         yield tmp_path
         return
     from tempfile import TemporaryDirectory
+    # Legacy private control requires a supported ACL backend. Keep the
+    # catalogue and reservation in runner scratch, but exercise staging on ZFS.
     with TemporaryDirectory(prefix='discard-recovery-', dir=zfs) as root:
-        monkeypatch.setenv('AUDIT_SCRATCH', root)
-        yield Path(root)
+        monkeypatch.setenv('AUDIT_DISCARD_WORKSPACE', str(Path(root) / 'workspace'))
+        yield tmp_path
 
 
 def test_0562_legacy_discard_fence_recovers_without_touching_import(discard_recovery_workspace):
@@ -792,7 +795,10 @@ def test_0562_legacy_discard_fence_recovers_without_touching_import(discard_reco
     cancelled = invoke(case, 'cancel_during_source_manifest', 'none', evidence / 'cancel')
     assert cancelled['returncode'] == 0, cancelled
     assert cancelled['result']['result']['stage'] == 'staging_retained', cancelled
-    staging = case / 'workspace' / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    workspace = Path(data['workspace'])
+    if native_root := os.environ.get('ADOPTION_ZFS_ROOT'):
+        assert workspace.is_relative_to(Path(native_root))
+    staging = workspace / 'SD-Kartensicherungen' / '.incoming' / 'J'
     [retained] = staging.rglob('status.json')
     retained_digest = hash_file(retained)
     before = snapshot(case, evidence / 'before-discard.json')

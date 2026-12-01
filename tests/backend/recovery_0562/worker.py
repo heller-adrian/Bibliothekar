@@ -4,10 +4,11 @@ import asyncio, hashlib, importlib, signal, traceback, time
 
 case=Path(sys.argv[1]);action=sys.argv[2];boundary=sys.argv[3];control=Path(sys.argv[4])
 # These are generated test paths, never persisted project configuration.
+workspace_path = Path(os.environ.get('AUDIT_DISCARD_WORKSPACE', case / 'workspace'))
 for key,value in {
- 'KAMERA_CONFIG':case/'settings.json','KAMERA_WORKSPACE':case/'workspace',
+ 'KAMERA_CONFIG':case/'settings.json','KAMERA_WORKSPACE':workspace_path,
  'KAMERA_DATABASE_DIR':case,'KAMERA_REGISTRY_DATABASE':case/'registry.sqlite3',
- 'KAMERA_LOG_DIR':case/'logs','KAMERA_POOL_PROBE':case/'workspace',
+ 'KAMERA_LOG_DIR':case/'logs','KAMERA_POOL_PROBE':workspace_path,
  'KAMERA_ARCHIVE_ROOT':case/'archive','KAMERA_IMPORT_ROOT':case/'card',
  'KAMERA_REMOVABLE_ROOT':case/'removable','KAMERA_NAS_SOURCE_ROOT':case/'nas',
  'KAMERA_REMOVABLE_MOUNT_ROOT':case/'removable','KAMERA_DEVICE_NODE_ROOT':case/'devices',
@@ -37,7 +38,7 @@ from app.library_context import resolve_library_context
 from app.storage_config import storage_paths
 from app.workspace_layout import ensure_workspace_layout
 
-DB=case/'kamera.sqlite3';REG=case/'registry.sqlite3';WS=case/'workspace'
+DB=case/'kamera.sqlite3';REG=case/'registry.sqlite3';WS=workspace_path
 counts={}
 
 def stop(label, *, details=None):
