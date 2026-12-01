@@ -1559,7 +1559,8 @@ def process_claimed_job(
             stage_ranges = {
                 "starting": (0, 5),
                 "source_manifest": (5, 120),
-                "copying": (120, 430),
+                "duplicate_check": (120, 180),
+                "copying": (180, 430),
                 "backup_verification": (430, 620),
                 "snapshot_created": (620, 630),
                 "metadata_analysis": (630, 850),
@@ -1739,7 +1740,7 @@ def process_claimed_job(
             # a NULL source_signature (notably for queued Trash restores).
             measured_source_signature: str | None = None
 
-            def persist_identity(signature: str, fingerprint: str) -> None:
+            def persist_identity(signature: str, fingerprint: str, checksums: set[str]) -> None:
                 nonlocal measured_source_signature
                 set_job_source_identity(
                     database_file,
@@ -1749,7 +1750,7 @@ def process_claimed_job(
                     allow_completed_duplicate=(operation == "folder_import"),
                 )
                 measured_source_signature = signature
-                refresh_import_origins()
+                refresh_import_origins(checksums)
 
             def admit_families(
                 analysis: dict[str, Any],
@@ -1792,25 +1793,49 @@ def process_claimed_job(
             imported_sha256: set[str] = set()
             duplicate_origins: dict[tuple[int, str], dict[str, Any]] = {}
             duplicate_origins_by_sha: dict[str, dict[str, Any]] = {}
+            missing_source_hashes: set[str] = set()
 
-            def refresh_import_origins() -> None:
+            def refresh_import_origins(checksums: set[str]) -> None:
                 # Read after the active fingerprint decision, never use a
                 # pre-hash snapshot that predates another completed import.
                 imported_hashes.clear(); imported_sha256.clear()
                 duplicate_origins.clear(); duplicate_origins_by_sha.clear()
                 from app.sd_recheck import catalog_origins
-                origin_rows = catalog_origins(database_file, REGISTRY_DATABASE_FILE, exclude_job_id=job_id)
+                message = "Vorhandene Kopien prüfen"
+                report_progress("verifying", "duplicate_check", 0, 0, message)
+                origin_rows = catalog_origins(database_file, REGISTRY_DATABASE_FILE,
+                                              exclude_job_id=job_id, checksums=checksums)
                 checked_folder=bool((job.get("result") or {}).get("verified_folder_check"))
                 # After an explicitly confirmed storage loss, historical SHA
-                # is no longer evidence of a retained copy. Inspect every
-                # registered catalogue and verify real retained bytes before
-                # building the normal duplicate set (also for SD imports).
+                # is no longer evidence of a retained copy. Verify matching
+                # bytes across all registered catalogues (also for SD imports).
                 from app.root_operations import _control_location, _read
                 replacement_state = _read(_control_location(WORKSPACE_PATH)/'state.json',{})
                 loss_confirmed = bool(replacement_state.get('storage_replacements'))
-                if loss_confirmed or (operation == "folder_import" and (job.get("duplicate_of_job_id") or checked_folder)):
+                verify_copies = loss_confirmed or (
+                    operation == "folder_import" and (job.get("duplicate_of_job_id") or checked_folder)
+                )
+                if origin_rows and verify_copies:
                     from app.source_reimport import retained_origins
-                    origin_rows = retained_origins(REGISTRY_DATABASE_FILE, origin_rows)
+                    catalogue_hashes = {str(row["sha256"]) for row in origin_rows}
+                    last_update = 0.0
+
+                    def check_cancelled_copy(_bytes=0):
+                        if operation == "folder_import" and _import_cancel_requested(job_id):
+                            raise ImportCancelled("Import wurde vom Nutzer abgebrochen.")
+
+                    def report_candidates(current, total):
+                        nonlocal last_update
+                        check_cancelled_copy()
+                        now = time.monotonic()
+                        if current in {0, total} or now - last_update >= 0.5:
+                            report_progress("verifying", "duplicate_check", current, total, message)
+                            last_update = now
+
+                    origin_rows = retained_origins(REGISTRY_DATABASE_FILE, origin_rows,
+                                                   progress_callback=check_cancelled_copy,
+                                                   candidate_progress=report_candidates)
+                    missing_source_hashes.update(catalogue_hashes - {str(row["sha256"]) for row in origin_rows})
                 imported_hashes.update((int(row["size_bytes"]), str(row["sha256"])) for row in origin_rows)
                 imported_sha256.update(str(row["sha256"]) for row in origin_rows if row.get("sha256"))
                 for row in origin_rows:
@@ -1920,11 +1945,9 @@ def process_claimed_job(
                     (capture_second[:19], camera_token.casefold()), set()
                 )
                 if repairing_missing_backup:
-                    # Evaluate only after identity_callback refreshed the
-                    # SHA-verified retained copies. A lost copy may be
-                    # re-created at its old name, but an existing copy still
-                    # forces collision-free naming. Never overwrite a path.
-                    return bool(digests.intersection(imported_sha256))
+                    # Only a positively established absence releases an old
+                    # name. Unrelated captures retain their catalogue names.
+                    return bool(digests - missing_source_hashes)
                 return bool(digests)
 
             if operation == 'folder_import' and (job.get('result') or {}).get('import_recovery') == 'resume':
@@ -5182,7 +5205,7 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
             history = [row for row in list_imported_source_files(DATABASE_FILE, source_device_id)
                        if (str(row["relative_path"]), int(row["size_bytes"]), int(row.get("modified_at_ns") or 0)) in current]
             wanted = {str(row["sha256"]) for row in history}
-            origins = [row for row in list_imported_media_origins(DATABASE_FILE) if str(row["sha256"]) in wanted]
+            origins = list_imported_media_origins(DATABASE_FILE, checksums=wanted)
             present = set()
             try:
                 present = {str(row["sha256"]) for row in catalogued_copy_presence(REGISTRY_DATABASE_FILE, origins)} if origins else set()
@@ -5404,7 +5427,8 @@ def api_jobs(observe_workspace: bool = True) -> dict[str, Any]:
     stage_ranges = {
         "starting": (0, 5),
         "source_manifest": (5, 120),
-        "copying": (120, 430),
+        "duplicate_check": (120, 180),
+        "copying": (180, 430),
         "backup_verification": (430, 620),
         "snapshot_created": (620, 630),
         "metadata_analysis": (630, 850),
@@ -12295,6 +12319,7 @@ def index() -> str:
 
     const stageLabels = {
       starting: "Vorbereitung", source_manifest: "Quelle inventarisieren",
+      duplicate_check: "Vorhandene Kopien prüfen",
       copying: "Dateien kopieren", backup_verification: "Sicherung prüfen",
       snapshot_created: "Prüfbeleg erstellen",
       metadata_analysis: "Aufnahmen analysieren",
@@ -12523,6 +12548,10 @@ def index() -> str:
       if (job.state === "interrupted" || job.state === "failed") {
         return "—";
       }
+      if (job.operation === "folder_import") {
+        // Weighted steps do not measure throughput or the cost of later stages.
+        return "—";
+      }
 
       const current = Number(
         job.overall_progress_current
@@ -12718,7 +12747,7 @@ def index() -> str:
         : "";
 
       const thumbnail = job.operation === "folder_import"
-        ? `<div class="bk-job-thumb"><img src="/api/jobs/${encodeURIComponent(jobId)}/thumbnail" alt="" loading="lazy" onerror="this.remove();this.parentElement.textContent='▣'"></div>`
+        ? `<div class="bk-job-thumb"><img src="/api/jobs/${encodeURIComponent(jobId)}/thumbnail" alt="" loading="lazy" onerror="this.parentElement.textContent='▣'"></div>`
         : `<div class="bk-job-thumb" aria-hidden="true">▣</div>`;
 
       const cancellable =
@@ -12779,7 +12808,11 @@ def index() -> str:
               <div class="progress-row">
                 <div class="progress-caption">
                   <span>Aktuelle Phase</span>
-                  <span class="bk-stage-value">${stagePercent} %</span>
+                  <span class="bk-stage-value">${stageCode === "duplicate_check"
+                    ? (job.stage_progress_total > 0
+                      ? Number(job.stage_progress_current || 0) + " / " + Number(job.stage_progress_total)
+                      : "—")
+                    : stagePercent + " %"}</span>
                 </div>
                 <div class="progress stage-progress" role="progressbar"
                   aria-label="${escapeHtml(stageLabel)}" aria-valuenow="${stagePercent}" aria-valuemin="0" aria-valuemax="100">
@@ -12850,9 +12883,10 @@ def index() -> str:
       const isDone = job.state === "completed";
       const isActive = activeStates.has(job.state);
       const expanded = openHistoryIds.has(jobId);
+      const activeLabel = stageLabels[stageCode] ? stageLabel : (window.BibliothekarI18n?.t?.(state) ?? state);
       const progressLabel = isDone
         ? `${bk0511ImportLabel("Abgeschlossen","Completed")} · ${fileCount ?? "–"} ${bk0511ImportLabel("Dateien","files")}`
-        : (isActive ? `${escapeHtml(window.BibliothekarI18n?.t?.(state) ?? state)} · ${percent}% · ${escapeHtml(remaining)}` : escapeHtml(state));
+        : (isActive ? `${escapeHtml(activeLabel)} · ${percent}%${remaining === "—" ? "" : " · " + escapeHtml(remaining)}` : escapeHtml(state));
       const actionMarkup = isHidden
         ? `<button type="button" class="secondary" data-history-unhide="${escapeHtml(jobId)}">Wieder einblenden</button>`
         : (isDone

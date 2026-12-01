@@ -144,6 +144,11 @@ XML
     mkdir -p "$source/saved/backup"
     sed 's/2026-07-22/2026-07-23/g' "$source/first/old-folders/camera/import/sample.xmp" > "$source/saved/backup/sample.xmp"
     printf 'different synthetic backup RAW\n' > "$source/saved/backup/sample.raf"
+    mkdir -p "$source/mixed"
+    cp "$source/first/old-folders/camera/import/sample.raf" "$source/mixed/known.raf"
+    cp "$source/first/old-folders/camera/import/sample.xmp" "$source/mixed/known.xmp"
+    printf 'new synthetic mixed folder RAW\n' > "$source/mixed/new.raf"
+    sed 's/2026-07-22/2026-07-24/g' "$source/mixed/known.xmp" > "$source/mixed/new.xmp"
     find "$source" -type f -print0 | sort -z | xargs -0 sha256sum > "$scratch/catalog-source.sha256"
   fi
   initial_image="$image"

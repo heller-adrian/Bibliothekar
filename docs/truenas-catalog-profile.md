@@ -17,6 +17,8 @@ Use [the standard Compose example](../compose.example.yaml) with `KAMERA_SOURCE_
 
 Use [the NAS source overlay](../compose.nas-source.yaml) to bind an inbox dataset. Copy photos to that inbox over SMB from another computer and choose the folder in **Import & Review → Back up a source**. The application can read the inbox but cannot change its contents. Mount an existing backup dataset at `/sources/import` to make it selectable as **Existing backups**.
 
+Folder imports use source SHA-256 checksums to look up potential duplicates in the registered catalogues. Bibliothekar verifies only the matching retained copies before skipping source files. A separate archive scan checks the whole archive for changes. If a matching copy has changed or its storage is unavailable, the import reports the affected path and retains its safety checks.
+
 The standard profile uses a read-only container filesystem, private bind mounts and no-new-privileges. It requires no privileged mode, host devices, udev mount, added capabilities or host mount propagation. Keep the archive read-only for additional libraries as well.
 
 The web application blocks direct removable device and folder requests when the helper is disabled. Folder check and recovery jobs for regular storage remain available. Pending removable jobs are left queued until an enabled deployment is available.

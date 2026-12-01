@@ -1,6 +1,7 @@
 """SD history/status regressions; synthetic files and databases only."""
 import hashlib,json
 from pathlib import Path
+import time
 import pytest
 from PIL import Image
 from app import main
@@ -186,7 +187,7 @@ def test_confirmed_reimport_uses_real_worker_and_preserves_source(fixture,monkey
             assert c.execute('select state from jobs where id=?',(first['id'],)).fetchone()[0]=='completed'
 
 
-@pytest.mark.parametrize('conflict',['corrupt','symlink','unavailable-root'])
+@pytest.mark.parametrize('conflict',['corrupt','symlink','unavailable-root','removed-during-read'])
 def test_reimport_uncertainty_preserves_everything(fixture,monkeypatch,conflict):
     from app.source_reimport import retained_origins
     from app.storage_config import storage_paths
@@ -195,13 +196,94 @@ def test_reimport_uncertainty_preserves_everything(fixture,monkeypatch,conflict)
     case,ws,reg,dbs,p,context=setup_live_import(fixture,monkeypatch);first=queue_and_run(dbs[0],context)
     origins=list_imported_media_origins(dbs[0]);original=storage_paths(ws)['backup_root']/origins[0]['current_relative_path']
     source=p.read_bytes()
-    if conflict=='corrupt':original.write_bytes(b'externally damaged')
+    if conflict=='corrupt':original.write_bytes(bytes([source[0] ^ 1]) + source[1:])
     elif conflict=='symlink':
         saved=original.rename(original.with_suffix('.saved'));original.symlink_to(saved)
-    else:
+    elif conflict=='unavailable-root':
         work=context.work_root;work.rename(work.with_name('unavailable'))
-    with pytest.raises(PipelineError):retained_origins(reg,origins)
+    def remove_during_read(_amount):
+        if conflict == "removed-during-read":
+            original.unlink(missing_ok=True)
+    with pytest.raises(PipelineError):
+        retained_origins(reg, origins, progress_callback=remove_during_read)
     assert p.read_bytes()==source
+
+
+@pytest.mark.parametrize("archive_count", [1, 10000])
+@pytest.mark.parametrize("matching_copy", [False, True])
+def test_folder_import_reads_only_matching_archive_bytes(fixture, monkeypatch, archive_count, matching_copy):
+    from app import sd_recheck, source_reimport
+    from app.database import claim_next_job, get_job
+
+    case, _, _, databases, photo, context = setup_live_import(fixture, monkeypatch, source_root="saved")
+    archive = case / "archive-second"
+    original = photo.read_bytes()
+    historical = archive / "renamed.jpg"
+    if matching_copy:
+        historical.write_bytes(original)
+        Image.new("RGB", (8, 8), "blue").save(photo.with_name("new.JPG"))
+        import subprocess
+        subprocess.run(["exiftool", "-overwrite_original", "-DateTimeOriginal=2026:07:22 10:15:00",
+                        str(photo.with_name("new.JPG"))], check=True, capture_output=True)
+    else:
+        historical.write_bytes(b"unrelated archive file")
+    (archive / "year").mkdir()
+    files = [(historical.name, historical.read_bytes())]
+    for index in range(archive_count - 1):
+        relative = f"year/unrelated-{index}.jpg"
+        content = f"unrelated-{index}".encode()
+        (archive / relative).write_bytes(content)
+        files.append((relative, content))
+    create_job(databases[1], job_id="ARCHIVED", kind="sd_import", trigger_type="manual", operation="legacy_adoption")
+    with database_connection(databases[1]) as connection:
+        connection.execute("UPDATE jobs SET state='completed' WHERE id='ARCHIVED'")
+        connection.executemany("""
+            INSERT INTO files (job_id, original_relative_path, current_relative_path, original_filename,
+                               extension, media_type, size_bytes, sha256_original, current_root_kind,
+                               created_at, updated_at)
+            VALUES ('ARCHIVED', ?, ?, ?, 'jpg', 'jpeg', ?, ?, 'camera_archive', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """, [
+            (name, name, name, len(content), hashlib.sha256(content).hexdigest())
+            for name, content in files
+        ])
+
+    actual = source_reimport.retained_origins
+    checked = []
+
+    def observe(registry, origins, *, progress_callback=None, candidate_progress=None):
+        copies = list(origins)
+        assert {file["current_relative_path"] for file in copies} == {historical.name}
+        hashed = 0
+
+        def progress(amount):
+            nonlocal hashed
+            hashed += amount
+            if progress_callback is not None:
+                progress_callback(amount)
+
+        result = actual(registry, copies, progress_callback=progress, candidate_progress=candidate_progress)
+        checked.append(hashed)
+        return result
+
+    monkeypatch.setattr(source_reimport, "retained_origins", observe)
+    monkeypatch.setattr(sd_recheck, "retained_origins", observe)
+    started = time.monotonic()
+    response = main.api_run_folder_import({"source_root_key": "saved", "source_relative_path": "CARD",
+                                           "source_mode": "folder"})
+    assert response.status_code == 202
+    for operation in ("sd_recheck", "folder_import"):
+        job = claim_next_job(databases[0])
+        assert job["operation"] == operation
+        main.process_claimed_job(job, library_context=context)
+        completed = get_job(databases[0], job["id"])
+        assert completed["state"] == "completed", completed
+    assert completed["result"]["source"]["duplicate_file_count"] == int(matching_copy)
+    assert completed["result"]["organization"]["file_count"] == 1
+    assert checked == ([len(original), len(original)] if matching_copy else [])
+    assert photo.read_bytes() == original
+    assert historical.read_bytes() == (original if matching_copy else b"unrelated archive file")
+    print(f"Archive catalogue {archive_count} files, {len(checked)} reads and {sum(checked)} bytes "
+          f"verified in {time.monotonic() - started:.2f} seconds.")
 
 
 def test_active_job_wins_over_old_completed_signature(tmp_path):

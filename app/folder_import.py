@@ -48,7 +48,7 @@ MEDIA_TYPES = {
 ProgressCallback = Callable[[str, str, int, int, str], None]
 MetadataCallback = Callable[[dict[str, Any], dict[str, str]], None]
 PathCallback = Callable[[list[dict[str, Any]]], None]
-IdentityCallback = Callable[[str, str], None]
+IdentityCallback = Callable[[str, str, set[str]], None]
 ImportHistoryCallback = Callable[[list[dict[str, Any]]], None]
 FamilyAdmissionCallback = Callable[[dict[str, Any], dict[str, str], dict[str, int]], dict[str, Any]]
 DestinationDirectoryCallback = Callable[[str], Path | None]
@@ -857,7 +857,7 @@ def run_folder_import_job(
         source_signature = quick_source_signature(source, cancellation_callback)
         source_fingerprint = manifest_fingerprint(all_entries)
         if identity_callback is not None:
-            identity_callback(source_signature, source_fingerprint)
+            identity_callback(source_signature, source_fingerprint, {entry["sha256"] for entry in all_entries})
 
         entries, already_imported, duplicate_details = partition_import_entries(
             all_entries,

@@ -10,7 +10,7 @@ async function verify(browser, enabled, lang, width) {
   const scans = [];
   const errors = [];
   const imports = [];
-  page.on("pageerror", error => errors.push(error.message));
+  page.on("pageerror", error => errors.push(error.stack || error.message));
   await page.addInitScript(({lang, width}) => {
     localStorage.setItem("bibliothekar-language", lang);
     localStorage.setItem("bibliothekar-theme", width < 600 ? "dark" : "light");
@@ -42,6 +42,17 @@ async function verify(browser, enabled, lang, width) {
     if (uri.pathname === "/api/jobs/folder-import") {
       imports.push(req.postDataJSON());
       return route.fulfill({json:{status:"sd_check", task_id:"folder-check", accepted:true}, status:202});
+    }
+    if (uri.pathname === "/api/import-history" && uri.searchParams.get("hidden") !== "true") {
+      return route.fulfill({json:{total:1, jobs:[{
+        id: "folder-import", operation: "folder_import", kind: "sd_import",
+        trigger_type: "manual", source_volume_label: "Inbox", state: "verifying",
+        stage: "duplicate_check", stage_progress_stage: "duplicate_check",
+        stage_progress_current: 1, stage_progress_total: 3,
+        overall_progress_current: 140, overall_progress_total: 1000,
+        created_at: new Date(Date.now() - 7 * 60000).toISOString(),
+        progress_message: "Vorhandene Kopien prüfen",
+      }]}});
     }
     if (uri.pathname === "/api/health")
       return route.fulfill({json:{tools:{},paths:{workspace:{writable:true}},runtime:{uid:568,gid:568},database:{initialized:true}}});
@@ -77,6 +88,13 @@ async function verify(browser, enabled, lang, width) {
     assert.deepEqual(deviceCalls, []);
     assert.deepEqual(scans, ["/api/sd-rechecks/folder-check"]);
   }
+  const history = page.locator('[data-history-row="folder-import"]');
+  await history.waitFor({state:"visible"});
+  const stage = lang === "de" ? "Vorhandene Kopien prüfen" : "Check existing copies";
+  assert.ok((await history.innerText()).includes(stage));
+  assert.doesNotMatch(await history.innerText(), /ca\.|approx\./);
+  await history.locator("[data-history-toggle]").click();
+  assert.equal(await history.locator(".bk-stage-value").innerText(), "1 / 3");
   assert.deepEqual(errors, []);
   await page.close();
 }

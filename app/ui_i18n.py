@@ -1014,6 +1014,7 @@ UI_TRANSLATIONS.update({
   "Quelle auswählen und anschließend sicher einlesen. Wähle einen Ordner auf dem NAS oder eine vorhandene Sicherung. Achtung: Jede Sicherung wird als vollständige Kopie angelegt; dabei werden Daten in den Arbeitsbestand geschrieben und zusätzlicher Speicherplatz benötigt.": "Choose a NAS folder or an existing backup and import it safely. Each backup is stored as a complete copy, added to the working inventory and requires extra disk space.",
   "Wähle einen Ordner auf dem NAS oder eine vorhandene Sicherung.": "Select a folder on the NAS or an existing backup.",
   "Vorhandene Sicherungen": "Existing backups",
+  "Vorhandene Kopien prüfen": "Check existing copies",
   "Quellprüfung läuft.": "Checking the source.",
   "Archivbestand": "Archive inventory",
   "Archiv neu scannen": "Rescan archive",

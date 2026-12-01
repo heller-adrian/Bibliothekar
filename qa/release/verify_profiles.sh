@@ -24,6 +24,7 @@ Archive inventory cancelled during hashing and restarted without publishing part
 Archive inventory verified original XMP backups and still detected unknown files on native ZFS.
 Catalog profile used UID/GID 568, regular mounts and no removable source helper on native ZFS.
 Catalog profile verified NAS and saved-folder imports, duplicates and restart on native ZFS.
+NAS folder import with the helper enabled skipped verified duplicates and imported new media on native ZFS.
 Switching the same installation between source profiles preserved libraries, imports and source bytes.
 EOF
 

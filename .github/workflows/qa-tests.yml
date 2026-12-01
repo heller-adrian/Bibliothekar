@@ -159,6 +159,7 @@ jobs:
             "tests/backend/test_rc2_server_preparation.py",
             "tests/backend/test_rc2_initial_library_preferences.py",
             "tests/backend/test_rc1_sd_reimport.py::test_confirmed_reimport_uses_real_worker_and_preserves_source",
+            "tests/backend/test_rc1_sd_reimport.py::test_folder_import_reads_only_matching_archive_bytes",
             "tests/backend/test_legacy_adoption_inventory.py",
             "tests/backend/test_legacy_adoption_dataset.py",
             "tests/backend/test_legacy_adoption_host.py",

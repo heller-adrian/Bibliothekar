@@ -734,7 +734,10 @@ def list_imported_media_origins(
     database_path: Path,
     *,
     exclude_job_id: str | None = None,
+    checksums: set[str] | None = None,
 ) -> list[dict[str, Any]]:
+    if checksums is not None and not checksums:
+        return []
     conditions = [
         """(j.operation IN ('folder_import','sd_import','metadata_multiple_import','legacy_adoption')
              OR f.current_root_kind='camera_archive')""",
@@ -745,6 +748,12 @@ def list_imported_media_origins(
     if exclude_job_id:
         conditions.append("f.job_id<>?")
         params.append(str(exclude_job_id))
+    if checksums is not None:
+        conditions.append("""(f.sha256_original IN (SELECT value FROM json_each(?))
+            OR (f.sha256_current IN (SELECT value FROM json_each(?))
+                AND f.current_root_kind='camera_archive'))""")
+        encoded = json.dumps(sorted(checksums))
+        params.extend((encoded, encoded))
     with database_connection(database_path) as connection:
         rows = connection.execute(
             f"""
@@ -771,7 +780,7 @@ def list_imported_media_origins(
         if (origin["current_root_kind"] == "camera_archive" and current
                 and current != origin["sha256"]):
             origins.append({**origin, "sha256": current, "size_bytes": origin["current_size_bytes"]})
-    return origins
+    return [origin for origin in origins if checksums is None or origin["sha256"] in checksums]
 
 
 def claim_next_job(

@@ -132,6 +132,30 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
     def read_storage_status():
         return api("/api/settings/storage-health")
 
+    def wait_import_job(path):
+        for _ in range(240):
+            job = api(path)
+            if job["state"] == "completed":
+                return job
+            assert job["state"] not in {"failed", "interrupted"}, job
+            time.sleep(.5)
+        raise AssertionError(f"Unfinished import: {path}")
+
+    def import_source(root, folder, *, duplicate=False):
+        result = api("/api/jobs/folder-import", method="POST", expected=202, payload={
+            "source_root_key": root, "source_relative_path": folder, "source_mode": "folder",
+            "request_id": str(uuid4()),
+        }, wait_for_startup=True)
+        check = wait_import_job("/api/sd-rechecks/" + result["task_id"])
+        import_id = check["result"].get("import_job_id")
+        if duplicate:
+            assert not import_id, check
+            return None
+        assert import_id, check
+        imported = wait_import_job("/api/jobs/" + import_id)
+        assert imported["result"]["organization"]["file_count"] >= 1, imported
+        return imported
+
     inventory = "/api/settings/archive-inventory"
 
     def await_inventory(identifier, *, terminal):
@@ -230,8 +254,14 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         assert api("/api/capabilities")["source_helper_enabled"] is enabled
         assert (b'id="bk-source-picker"' in request("/")) is enabled
         assert len(api("/api/libraries")["libraries"]) == 2
-        assert api("/api/import-history")["total"] == 2
-        if not enabled:
+        assert api("/api/import-history")["total"] == (2 if enabled else 3)
+        if enabled:
+            imported = import_source("nas", "mixed")
+            assert imported["result"]["source"]["duplicate_file_count"] == 2, imported
+            assert imported["result"]["organization"]["file_count"] == 2, imported
+            assert api("/api/import-history")["total"] == 3
+            print("NAS folder import with the helper enabled skipped verified duplicates and imported new media on native ZFS.")
+        else:
             api("/api/source-devices", expected=409)
             subprocess.run(["docker", "exec", container, "python", "-c",
                             "import socket; assert socket.socket().connect_ex(('127.0.0.1', 8090)) != 0"],
@@ -357,29 +387,6 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
                 "display_name": "Second smoke library", "archive_root": "/second-library",
             })["library"]
             assert second["library_id"] != "main"
-
-            def wait_job(path):
-                for _ in range(240):
-                    job = api(path)
-                    if job["state"] == "completed":
-                        return job
-                    assert job["state"] not in {"failed", "interrupted"}, job
-                    time.sleep(.5)
-                raise AssertionError(f"Unfinished import: {path}")
-
-            def import_source(root, folder, *, duplicate=False):
-                result = api("/api/jobs/folder-import", method="POST", expected=202, payload={
-                    "source_root_key": root, "source_relative_path": folder, "source_mode": "folder",
-                    "request_id": str(uuid4()),
-                })
-                check = wait_job("/api/sd-rechecks/" + result["task_id"])
-                import_id = check["result"].get("import_job_id")
-                if duplicate:
-                    assert not import_id, check
-                    return
-                assert import_id, check
-                imported = wait_job("/api/jobs/" + import_id)
-                assert imported["result"]["organization"]["file_count"] >= 1, imported
 
             import_source("nas", "first")
             import_source("nas", "first", duplicate=True)

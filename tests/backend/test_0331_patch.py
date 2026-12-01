@@ -436,6 +436,15 @@ def test_0331_reimport_duplicate_origin_keeps_original_source_size(tmp_path: Pat
     assert len(origins) == 1
     assert origins[0]["size_bytes"] == len(b"original-size")
     assert origins[0]["sha256"] == "SOURCE-HASH"
+    assert list_imported_media_origins(database, checksums={"CORRECTED-HASH"}) == []
+    with database_connection(database) as connection:
+        connection.execute("UPDATE files SET current_root_kind='camera_archive' WHERE id=?", (file_id,))
+    [original] = list_imported_media_origins(database, checksums={"SOURCE-HASH"})
+    [corrected] = list_imported_media_origins(database, checksums={"CORRECTED-HASH"})
+    assert original["size_bytes"] == len(b"original-size")
+    assert corrected["size_bytes"] == 999
+    assert corrected["sha256"] == "CORRECTED-HASH"
+    assert list_imported_media_origins(database, checksums=set()) == []
 
 def test_0331_new_import_persists_original_source_size(tmp_path: Path):
     database = tmp_path / "kamera.sqlite3"
