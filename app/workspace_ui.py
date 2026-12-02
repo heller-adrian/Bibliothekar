@@ -2626,7 +2626,7 @@ WORKSPACE_HTML = r"""<!doctype html>
         } catch (_) {}
       }
       if (!workspace?.statistics) setStatus("Arbeitsbestände werden geladen …");
-      const data = await getJson("/api/jobs?observe_workspace=false");
+      const data = await getJson("/api/jobs?observe_workspace=false&include_backup_deletion=false");
       if(request!==jobsLoadSerial)return;
       await writeWorkspaceSnapshot(cacheKey,data,()=>request===jobsLoadSerial);
       if(request!==jobsLoadSerial)return;

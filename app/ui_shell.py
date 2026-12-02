@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from html import escape
 import re
+from app import __version__
 from app.library_runtime import get_current_library
 from app.ui_i18n import I18N_UI_JS
 
@@ -5857,13 +5858,6 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
     try { sessionStorage.removeItem("bk-tab-navigation-0451"); } catch (_) {}
   });
 
-  fetch("/api/health", {cache: "no-store"}).then(r => r.ok ? r.json() : null).then(data => {
-    if (!data) return;
-    document.querySelectorAll("[data-bk-version]").forEach(node => {
-      const deployment = data.deployment_version || data.version || "";
-      node.textContent = deployment;
-    });
-  }).catch(() => {});
 })();
 """
 
@@ -6191,7 +6185,7 @@ def _shell_markup(active_area: str, subarea: str | None) -> str:
       <button class="bk-dialog-close" type="button" data-bk-dialog-close aria-label="Schließen">×</button>
     </div>
     <p style="line-height:1.55">Bibliothekar organisiert Kameraimporte sicher vom ersten Einlesen bis in die dauerhafte Kamerabibliothek.</p>
-    <p style="color:var(--bk-muted)">Version <span data-bk-version>1.1.3</span></p>
+    <p style="color:var(--bk-muted)">Version <span data-bk-version>{escape(__version__)}</span></p>
   </div>
 </dialog>
 

@@ -250,7 +250,7 @@ def test_0263_archived_edit_rescans_sortiert_xmp_export_and_ignores_deleted_db_f
     assert export["action"] == "move"
 
 
-def test_0263_archive_verification_requires_current_relative_path(tmp_path):
+def test_0263_archive_verification_requires_current_relative_path(tmp_path, monkeypatch):
     db = tmp_path / "db.sqlite3"
     initialize_database(db)
     archive = tmp_path / "archive"
@@ -283,10 +283,23 @@ def test_0263_archive_verification_requires_current_relative_path(tmp_path):
     correct.parent.mkdir(parents=True, exist_ok=True)
     correct.write_bytes(camera)
 
+    for year, event_folder in [('2026', 'Other event'), ('2025', 'Older event')]:
+        unrelated = archive / year / event_folder / 'A.JPG'
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_bytes(b'unrelated data')
+    from app import event_inventory
+    hashed_paths = []
+    hash_file = event_inventory._sha256_file
+    def record_hash(path):
+        hashed_paths.append(path)
+        return hash_file(path)
+    monkeypatch.setattr(event_inventory, '_sha256_file', record_hash)
+
     verified = verify_event_archive(db, archive, "j", "e")
     assert verified["verified"] is True
     assert verified["missing_file_count"] == 0
     assert verified["mismatched_file_count"] == 0
+    assert hashed_paths == [correct]
 
 
 def test_0263_ssd_release_requires_same_current_ssd_and_archive_placement(tmp_path):

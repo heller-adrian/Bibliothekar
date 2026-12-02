@@ -149,6 +149,20 @@ def test_0455_history_uses_real_phase_values():
     assert "bk-stage-badge" in code
     assert "requestForcedImportCancel" in code
     assert "preflight_folder_import(" in code
-    assert "A stopped copy is evidence" in (
-        Path(__file__).resolve().parents[2] / "app/folder_import.py"
-    ).read_text()
+
+
+def test_cancelled_partial_copy_requires_unchanged_source_bytes(tmp_path):
+    from app.import_cancellation import _identity, _verify_source_copy
+    from app.pipeline import PipelineError
+
+    original = tmp_path / 'camera.JPG'
+    staged = tmp_path / 'copy.JPG'
+    data = b'camera bytes'
+    original.write_bytes(data)
+    staged.write_bytes(data[:6])
+    entry = {'size_bytes': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+    _verify_source_copy(original, staged, entry, _identity(staged.stat()))
+
+    original.write_bytes(data[:6] + b'X' * (len(data) - 6))
+    with pytest.raises(PipelineError, match='original no longer matches'):
+        _verify_source_copy(original, staged, entry, _identity(staged.stat()))

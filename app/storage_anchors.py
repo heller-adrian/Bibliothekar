@@ -226,18 +226,18 @@ def database_issues(workspace, database, state, *, initializing=False):
         try:
             if not path.is_file() or path.resolve() != path:
                 raise ValueError('required database missing or symlink')
-            before = _stamp(path)
+            # Requests can arrive in parallel during navigation. Let only
+            # one check run here, then reuse the existing DB+WAL stamp proof.
             with _INTEGRITY_LOCK:
-                cached = _INTEGRITY.get(str(path))
-            if cached == before:
-                continue
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=5)) as connection:
-                connection.execute('BEGIN')
-                check = connection.execute('PRAGMA quick_check').fetchall()
-                if check != [('ok',)] or connection.execute('PRAGMA foreign_key_check').fetchone():
-                    raise ValueError('SQLite integrity / foreign keys invalid: '+str(check[:3]))
-            if before == _stamp(path):
-                with _INTEGRITY_LOCK:
+                before = _stamp(path)
+                if _INTEGRITY.get(str(path)) == before:
+                    continue
+                with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, timeout=5)) as connection:
+                    connection.execute('BEGIN')
+                    check = connection.execute('PRAGMA quick_check').fetchall()
+                    if check != [('ok',)] or connection.execute('PRAGMA foreign_key_check').fetchone():
+                        raise ValueError('SQLite integrity / foreign keys invalid: '+str(check[:3]))
+                if before == _stamp(path):
                     _INTEGRITY[str(path)] = before
         except (sqlite3.Error, OSError, ValueError) as error:
             result.append({'code': 'catalog_unavailable', 'path': str(path), 'detail': str(error)})

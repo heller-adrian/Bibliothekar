@@ -744,6 +744,7 @@ def run_folder_import_job(
     central_stock: bool = False,
     allow_workspace_source: bool = False,
     cancellation_callback: CancellationCallback | None = None,
+    staged_file_callback: Callable[[Path, os.stat_result], None] | None = None,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc).astimezone()
 
@@ -805,7 +806,12 @@ def run_folder_import_job(
         raise PipelineError(f"Protokollziel existiert bereits: {permanent_protocol}")
 
     validate_active_roots()
-    temporary_protocol.mkdir(parents=True)
+    if staged_file_callback is None:
+        temporary_protocol.mkdir(parents=True)
+    else:
+        temporary_job_root.mkdir(parents=True)
+        staged_file_callback(temporary_job_root, temporary_job_root.lstat())
+        temporary_protocol.mkdir()
     status: dict[str, Any] = {
         "schema_version": 3,
         "job_id": job_id,
@@ -955,6 +961,7 @@ def run_folder_import_job(
             entries,
             progress_callback=report_copy_progress,
             cancellation_callback=check_cancelled,
+            staged_file_callback=staged_file_callback,
         )
 
         progress(
@@ -1229,8 +1236,8 @@ def run_folder_import_job(
         )
         return status
     except ImportCancelled:
-        # A stopped copy is evidence, not disposable scratch. Publication itself
-        # rolls owned moves back; preserve staged bytes and all protocol files.
+        # The worker may qualify staging for cleanup after publication has
+        # rolled back its owned moves. Without that proof keep the evidence.
         append_log(log_dir, {
             "time": datetime.now(timezone.utc).astimezone().isoformat(),
             "job_id": job_id,

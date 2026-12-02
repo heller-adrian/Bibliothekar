@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import urllib.error
 import urllib.parse
@@ -20,7 +21,7 @@ from functools import wraps
 
 from PIL import Image, ImageOps
 
-from fastapi.concurrency import contextmanager_in_threadpool
+from fastapi.concurrency import contextmanager_in_threadpool, run_in_threadpool
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from app import __version__
@@ -1160,7 +1161,9 @@ async def library_context_middleware(request: Request, call_next):
     if request.method == "GET" and request.url.path == "/healthz":
         return await call_next(request)
     from app.managed_storage_health import inspect_storage
-    storage = inspect_storage(WORKSPACE_PATH,database=DATABASE_FILE)
+    # Storage validation can read a changed SQLite catalogue. Keep that I/O
+    # off the async request loop without changing the admission checks.
+    storage = await run_in_threadpool(inspect_storage, WORKSPACE_PATH, database=DATABASE_FILE)
     if request.method == "GET" and request.url.path == "/api/settings/recovery-diagnostics":
         return await call_next(request)
     if request.url.path in {"/api/settings/storage-health", "/api/settings/storage-paths", "/api/settings/storage-recheck", "/api/settings/storage-initialize", "/api/settings/storage-replace", "/api/settings/appdata-restore", "/api/libraries"} and (request.url.path!='/api/libraries' or request.method=='GET'):
@@ -1421,6 +1424,10 @@ def process_claimed_job(
         "metadata_general_import",
         "trash_import",
     }
+    staged_entries = {}
+
+    def remember_staged(path, info):
+        staged_entries[path] = [info.st_dev, info.st_ino]
 
     try:
         _guard_removable_job(job)
@@ -1960,6 +1967,7 @@ def process_claimed_job(
                         if operation == "folder_import"
                         else None
                     ),
+                    staged_file_callback=remember_staged if operation == "folder_import" else None,
                 )
             organization = result.get("organization", {})
             if str(job.get("trigger_type") or "") in {"approved_sd", "usb_key"}:
@@ -2210,24 +2218,19 @@ def process_claimed_job(
                 )
 
     except ImportCancelled:
-        from app.import_recovery import LEGACY_CANCEL_MESSAGE, import_staging_is_passive
+        from app import import_cancellation
+        from app.import_recovery import LEGACY_CANCEL_MESSAGE
         try:
-            if operation == 'folder_import' and import_staging_is_passive(
-                database_file, REGISTRY_DATABASE_FILE, workspace_path, LOG_PATH, job_id,
-                worker_cancelled=True,
-            ):
-                with database_connection(database_file) as connection:
-                    now = datetime.now(timezone.utc).isoformat()
-                    changed = connection.execute(
-                        """UPDATE jobs SET state='failed',stage='cancelled',history_hidden=1,
-                           error_message=NULL,progress_message=?,updated_at=?,finished_at=?
-                           WHERE id=? AND state IN ('copying','verifying','backup_verified','analyzing_metadata','organizing')""",
-                        ('Import abgebrochen.', now, now, job_id),
-                    ).rowcount
-                    if changed != 1:
-                        raise RuntimeError('Importzustand hat sich während des Abbruchs geändert.')
-            else:
+            try:
+                cleanup = import_cancellation.prepare(
+                    database_file, REGISTRY_DATABASE_FILE, workspace_path, LOG_PATH, job_id,
+                    Path(job['source_path']), staged_entries,
+                )
+            except (OSError, PipelineError) as error:
+                print('Import cancellation kept staging:', job_id, str(error), flush=True)
                 fail_job(database_file, job_id, stage='staging_retained', error_message=LEGACY_CANCEL_MESSAGE)
+            else:
+                import_cancellation.discard(database_file, job_id, *cleanup)
         finally:
             _clear_import_cancel(job_id)
         return
@@ -4825,12 +4828,12 @@ def source_device_id_for_path(path: Path, root_key: str, root: Path) -> str | No
     return relative.parts[0] if relative.parts else None
 
 
-def import_source_summary(path: Path, root_key: str, root: Path) -> dict[str, Any]:
+def import_source_summary(path: Path, root_key: str, root: Path, *, preview: bool = False) -> dict[str, Any]:
     relative = path.relative_to(root).as_posix() or "."
     file_count = 0
     media_count = 0
     total_size = 0
-    source_device_id = source_device_id_for_path(path, root_key, root)
+    source_device_id = None if preview else source_device_id_for_path(path, root_key, root)
     from app.source_filter import should_ignore_source_path
     history_rows = (
         list_imported_source_files(DATABASE_FILE, source_device_id)
@@ -4847,13 +4850,13 @@ def import_source_summary(path: Path, root_key: str, root: Path) -> dict[str, An
     ignored_fast = 0
     history_paths = {str(row["relative_path"]) for row in history_rows}
     for item in path.rglob("*"):
-        if item.is_symlink() or not item.is_file():
-            continue
         try:
-            stat = item.stat()
-            size = stat.st_size
+            info = item.stat(follow_symlinks=False)
         except OSError:
             continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        size = info.st_size
         file_count += 1
         total_size += size
         relative_item = item.relative_to(path).as_posix()
@@ -4861,12 +4864,24 @@ def import_source_summary(path: Path, root_key: str, root: Path) -> dict[str, An
             ignored_fast += 1
             continue
         media_count += 1
-        if (relative_item, int(size), int(stat.st_mtime_ns)) in fast_history:
+        if (relative_item, size, info.st_mtime_ns) in fast_history:
             already_imported_fast += 1
         elif relative_item in history_paths:
             changed_fast += 1
         else:
             new_fast += 1
+    counts = {
+        "root_key": root_key,
+        "relative_path": relative,
+        "name": path.name,
+        "file_count": file_count,
+        "media_file_count": media_count,
+        "total_size_bytes": total_size,
+    }
+    if preview:
+        # The browser only displays these counts. Import admission always
+        # does its own source and catalogue verification in the worker.
+        return counts
     signature = quick_source_signature(path)
     duplicate = find_folder_import_by_identity(
         DATABASE_FILE,
@@ -4902,12 +4917,7 @@ def import_source_summary(path: Path, root_key: str, root: Path) -> dict[str, An
     elif related or (previous and history_rows):
         import_status = "already_imported" if related else "no_changes"
     return {
-        "root_key": root_key,
-        "relative_path": relative,
-        "name": path.name,
-        "file_count": file_count,
-        "media_file_count": media_count,
-        "total_size_bytes": total_size,
+        **counts,
         "source_signature": signature,
         "source_device_id": source_device_id,
         "already_imported_file_count": already_imported_fast,
@@ -5027,32 +5037,30 @@ def api_source_folders(root_key: str = "nas", relative_path: str = ".") -> dict[
         raise HTTPException(status_code=403, detail="Keine Leseberechtigung für diesen NAS-Ordner. Bitte die Freigabe- und Durchquerungsrechte prüfen.") from error
     if not current.is_dir():
         raise HTTPException(status_code=422, detail="Pfad ist kein Ordner.")
-    directories = []
+    rel = current.relative_to(root)
     try:
-        for child in sorted(current.iterdir(), key=lambda item: item.name.casefold()):
-            if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
-                continue
-            directories.append({"name": child.name, "relative_path": child.relative_to(root).as_posix()})
+        with os.scandir(current) as children:
+            names = sorted((child.name for child in children if not child.name.startswith(".")
+                            and child.is_dir(follow_symlinks=False)), key=str.casefold)
     except PermissionError as error:
         raise HTTPException(status_code=403, detail="Keine Leseberechtigung für diesen NAS-Ordner. Bitte die Freigabe- und Durchquerungsrechte prüfen.") from error
-    rel = current.relative_to(root)
     parent = None if not rel.parts else Path(*rel.parts[:-1]).as_posix() or "."
     return {
         "root_key": root_key,
         "relative_path": rel.as_posix() or ".",
         "parent_relative_path": parent,
-        "directories": directories,
+        "directories": [{"name": name, "relative_path": (rel / name).as_posix()} for name in names],
     }
 
 
 @app.get("/api/source-folder-summary", tags=["Import"])
-def api_source_folder_summary(root_key: str = "nas", relative_path: str = ".") -> dict[str, Any]:
+def api_source_folder_summary(root_key: str = "nas", relative_path: str = ".", preview: bool = False) -> dict[str, Any]:
     """Return statistics for the selected folder, not a discovered backup."""
     root = _safe_root(root_key)
     source = resolve_import_source(relative_path, root_key)
     if source == root:
         raise HTTPException(status_code=422, detail="Bitte einen einzelnen Quellordner auswählen.")
-    return import_source_summary(source, root_key, root)
+    return import_source_summary(source, root_key, root, preview=preview)
 
 
 def _folder_import_runtime_blocker() -> str | None:
@@ -5420,14 +5428,14 @@ def api_import_recovery(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     "/api/jobs",
     tags=["Aufträge"],
 )
-def api_jobs(observe_workspace: bool = True) -> dict[str, Any]:
+def api_jobs(observe_workspace: bool = True, include_backup_deletion: bool = True) -> dict[str, Any]:
     if observe_workspace:
         try:
             reconcile_global_central_stock_state(force=False)
         except Exception as error:
             print(f"Zentralbestands-Abgleich übersprungen: {error}", flush=True)
     jobs = list_jobs()
-    central_root = workspace_backup_root(WORKSPACE_PATH)
+    central_root = workspace_backup_root(WORKSPACE_PATH) if include_backup_deletion else None
 
     lifecycle_by_job = {
         str(item.get("job_id") or ""): item
@@ -5479,7 +5487,8 @@ def api_jobs(observe_workspace: bool = True) -> dict[str, Any]:
             )
 
         if (
-            str(job.get("kind") or "") == "sd_import"
+            central_root is not None
+            and str(job.get("kind") or "") == "sd_import"
             and str(job.get("operation") or "") == "folder_import"
             and str(job.get("state") or "") == "completed"
         ):
@@ -13347,7 +13356,7 @@ def index() -> str:
       folderImportButton.disabled = false;
       folderSourceDetail.textContent = "Ausgewählten Ordner prüfen …";
       try {
-        const params = new URLSearchParams({root_key:rootKey, relative_path:relativePath});
+        const params = new URLSearchParams({root_key:rootKey, relative_path:relativePath, preview:"true"});
         const response = await fetch("/api/source-folder-summary?" + params, {cache:"no-store"});
         const source = await response.json();
         if (!response.ok) throw new Error(source.detail || "Ordner konnte nicht geprüft werden.");

@@ -431,15 +431,19 @@ def pending_reservations(database, registry, workspace, logs):
                 raise PipelineError('import_recovery_bindings_changed: '+str(path))
             _check(bindings)
             relative(ids['job_id'])
+            from app import import_cancellation
+            cleaned = import_cancellation.resume(database, workspace, logs, parent, record)
             from contextlib import closing
             from app.operation_health import read_connection
             with closing(read_connection(database)) as conn:
                 outcome = conn.execute('SELECT stage FROM jobs WHERE id=?', (ids['job_id'],)).fetchone()
-            if outcome is not None and outcome['stage'] == 'cancelled' and import_staging_is_passive(
+            if cleaned or (outcome is not None and outcome['stage'] == 'cancelled' and import_staging_is_passive(
                 database, registry, workspace, logs, ids['job_id'],
-            ):
+            )):
                 receipt_path = parent / ('import-cancelled-' + nonce + '.json')
-                receipt = {'reservation': record, 'disposition': 'cancelled_with_unpublished_evidence'}
+                receipt = {'reservation': record, 'disposition': (
+                    'cancelled_staging_removed' if cleaned else 'cancelled_with_unpublished_evidence'
+                )}
                 older = _read(receipt_path, None)
                 if older is not None and older != receipt:
                     raise PipelineError('import_cancellation_receipt_changed: ' + str(receipt_path))

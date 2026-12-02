@@ -612,6 +612,11 @@ try:
         elif action=='cancel_during_source_manifest':
             if boundary=='cancel.terminal_record':
                 hook(main,'_clear_import_cancel',boundary,when='before')
+            elif boundary=='cancel.legacy_retain':
+                from app import import_cancellation
+                def retain_as_old_release(database, job_id, *_):
+                    import_cancellation.mark_cancelled(database, job_id)
+                import_cancellation.discard = retain_as_old_release
             from app import folder_import
             source_manifest=folder_import.source_manifest
             def cancel_manifest(*args, **kwargs):
@@ -624,9 +629,31 @@ try:
             persist=main.store_metadata_analysis
             def cancel_after_persist(*args, **kwargs):
                 result=persist(*args, **kwargs)
+                if boundary == 'cancel.foreign_copy':
+                    stage = storage_paths(WS)['backup_root'] / '.incoming' / 'J' / 'Original'
+                    staged_file = next(p for p in stage.rglob('*') if p.is_file())
+                    replacement = stage / 'foreign-replacement'
+                    replacement.write_bytes(staged_file.read_bytes())
+                    replacement.replace(staged_file)
+                elif boundary == 'cancel.missing_source':
+                    original = next(p for p in (case/'card').rglob('*') if p.is_file())
+                    original.rename(original.with_suffix('.retained-by-test'))
                 main._request_import_cancel('J')
                 return result
             main.store_metadata_analysis=cancel_after_persist
+            if boundary == 'cancel.cleanup_progress':
+                from app import import_cancellation
+                remove = import_cancellation._remove_proven_copies
+                def stop_after_first_unlink(stage, intent, check_roots, *args):
+                    count = 0
+                    def check():
+                        nonlocal count
+                        check_roots()
+                        count += 1
+                        if count == 2:
+                            stop(boundary)
+                    return remove(stage, intent, check, *args)
+                import_cancellation._remove_proven_copies = stop_after_first_unlink
             operate(data['kind'])
             result=get_job(DB, 'J')
         elif action=='adoption_blockers':
@@ -634,12 +661,19 @@ try:
             result=later_adoption_blockers(resolve_library_context(REG,'main'))
         elif action=='cancel_during_import_publication':
             from app import folder_import
+            from app import import_cancellation
             publish=folder_import.publish_import_file
             def cancel_after_first_publish(*args, **kwargs):
                 result=publish(*args, **kwargs)
                 main._request_import_cancel('J')
                 return result
             folder_import.publish_import_file=cancel_after_first_publish
+            prepare = import_cancellation.prepare
+            def save_move_evidence(database, registry, workspace, logs, job_id, *args):
+                result = prepare(database, registry, workspace, logs, job_id, *args)
+                (control/'cancelled-moves.json').write_bytes((result[0]/'move-journal.json').read_bytes())
+                return result
+            import_cancellation.prepare = save_move_evidence
             operate(data['kind'])
             result=get_job(DB, 'J')
         elif action=='cancel_after_import_publication':
