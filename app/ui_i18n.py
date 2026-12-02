@@ -1454,6 +1454,9 @@ UI_TRANSLATIONS.update({
     "Quellprüfung wartet auf Verarbeitung.":"Source check is waiting to run.",
     "Prüfung abbrechen":"Cancel check",
     "Prüfung abgebrochen. Keine Dateien verändert.":"Check cancelled. No files were changed.",
+    "Import abgebrochen.": "Import cancelled.",
+    "Der Import wird bereits abgeschlossen.": "The import is already being finalized.",
+    "Der Import ist bereits abgeschlossen.": "The import has already completed.",
     "Quelle wird vollständig geprüft.":"Checking the complete source.",
 })
 

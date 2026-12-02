@@ -869,6 +869,7 @@ def run_folder_import_job(
         if already_imported and not any(classify_media(Path(item["relative_path"])) in MEDIA_TYPES for item in entries):
             # A verified duplicate-only recheck is a successful no-op. Preserve
             # per-card history even when no bytes need to be published.
+            check_cancelled()
             if import_history_callback is not None:
                 import_history_callback(already_imported)
             status.update({"state": "success", "stage": "completed", "temporary_backup_removed": True,
@@ -1109,6 +1110,9 @@ def run_folder_import_job(
         # Erst ab vollständiger, bestätigter Überführung gehören diese Pfade
         # diesem Job. Vorher ist der Rollback ausschließlich Sache der Move-Routine.
         committed_plan = list(plan)
+        # The catalogue now owns the verified destinations. A late request
+        # cannot convert this committed import into a failed cancellation.
+        cancellation_callback = None
 
         if import_history_callback is not None:
             imported_paths = {str(item["source_relative_path"]) for item in plan}

@@ -29,7 +29,7 @@ if (case/'case.json').exists():
 # These fixtures queue approved SD imports. Use the enabled profile for
 # execution and every restart, while keeping the simulated source in scratch.
 if fixture_kind in {'import', 'multi', 'claims'}:
-    os.environ['KAMERA_SOURCE_HELPER_ENABLED'] = 'true'
+    os.environ['KAMERA_SOURCE_HELPER_ENABLED'] = 'false' if os.environ.get('AUDIT_IMPORT_PROFILE') == 'nas-only' else 'true'
 
 from app import main
 from app.database import initialize_database,database_connection,create_job,claim_next_job,get_job
@@ -195,7 +195,8 @@ def seed(kind):
                 with p.open('ab') as f:f.write(b'AUDIT-SYNTHETIC-PADDING'*150000)
             data['expected'][p.name]=hashlib.sha256(p.read_bytes()).hexdigest()
         data['databases']=[str(DB)]+second_libraries(2 if kind in {'multi','claims'} else 0)
-        create_job(DB,job_id='J',kind='sd_import',trigger_type='approved_sd',operation='folder_import',source_path=str(case/'card'))
+        trigger = 'manual' if os.environ.get('AUDIT_IMPORT_PROFILE', '').startswith('nas-') else 'approved_sd'
+        create_job(DB,job_id='J',kind='sd_import',trigger_type=trigger,operation='folder_import',source_path=str(case/'card'))
         data['source']=str(case/'card')
         if kind=='claims':
             from tests.backend.test_0311_global_stock import _preview
@@ -609,6 +610,8 @@ try:
                 result={'status_code':error.status_code,'detail':error.detail}
         elif action=='discard_history':result=main.api_import_history()
         elif action=='cancel_during_source_manifest':
+            if boundary=='cancel.terminal_record':
+                hook(main,'_clear_import_cancel',boundary,when='before')
             from app import folder_import
             source_manifest=folder_import.source_manifest
             def cancel_manifest(*args, **kwargs):
@@ -624,6 +627,29 @@ try:
                 main._request_import_cancel('J')
                 return result
             main.store_metadata_analysis=cancel_after_persist
+            operate(data['kind'])
+            result=get_job(DB, 'J')
+        elif action=='adoption_blockers':
+            from app.legacy_adoption_mode import later_adoption_blockers
+            result=later_adoption_blockers(resolve_library_context(REG,'main'))
+        elif action=='cancel_during_import_publication':
+            from app import folder_import
+            publish=folder_import.publish_import_file
+            def cancel_after_first_publish(*args, **kwargs):
+                result=publish(*args, **kwargs)
+                main._request_import_cancel('J')
+                return result
+            folder_import.publish_import_file=cancel_after_first_publish
+            operate(data['kind'])
+            result=get_job(DB, 'J')
+        elif action=='cancel_after_import_publication':
+            from app import folder_import
+            move=folder_import.move_import_into_workspace
+            def cancel_after_move(*args, **kwargs):
+                result=move(*args, **kwargs)
+                main._request_import_cancel('J')
+                return result
+            folder_import.move_import_into_workspace=cancel_after_move
             operate(data['kind'])
             result=get_job(DB, 'J')
         elif action=='repeat_import':

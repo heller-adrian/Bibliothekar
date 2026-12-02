@@ -175,6 +175,9 @@ jobs:
             "tests/backend/test_rc11_bootstrap.py::test_new_working_directory_replaces_inherited_native_acl_and_reads_it_back",
             "tests/backend/test_0562_process_recovery.py::test_sd_import_sigkill[import.hash_chunk]",
             "tests/backend/test_0562_process_recovery.py::test_0562_legacy_discard_fence_recovers_without_touching_import",
+            "tests/backend/test_0562_process_recovery.py::test_0562_early_cancellation_removes_history_and_releases_adoption[nas-only]",
+            "tests/backend/test_0562_process_recovery.py::test_0562_early_cancellation_removes_history_and_releases_adoption[sd]",
+            "tests/backend/test_0562_process_recovery.py::test_0562_interrupted_publication_cancels_with_verified_rollback",
             "tests/backend/test_f12_no_clobber.py::test_real_sigkill_around_atomic_publication_and_three_startups[import.publish_before]"
           ]
           JSON
@@ -220,6 +223,9 @@ jobs:
               "test_rc6_manual_availability_uses_bound_xmp_name[photo.RAF]",
               "test_initial_setup_decision_waits_for_transient_adoption_reader",
               "test_0562_legacy_discard_fence_recovers_without_touching_import",
+              "test_0562_early_cancellation_removes_history_and_releases_adoption[nas-only]",
+              "test_0562_early_cancellation_removes_history_and_releases_adoption[sd]",
+              "test_0562_interrupted_publication_cancels_with_verified_rollback",
               "test_rc7_authorized_rollback_cleans_holding_on_first_attempt[native-zfs]",
               "test_rc7_replans_stale_xmp_package_with_35_saved_events[unstarted-native-zfs]",
               "test_rc7_replans_stale_xmp_package_with_35_saved_events[journaled-native-zfs]",

@@ -217,7 +217,14 @@ def later_adoption_blockers(library):
             messages.append("Schließe offene Import- und Hintergrundaufträge ab.")
     if not messages:
         try:
-            assert_no_pending(library.workspace_root, [library.database_path], library_id=library.library_id)
+            from app.import_recovery import terminal_staging_is_qualified
+            from app.main import DATABASE_FILE, LOG_PATH, REGISTRY_DATABASE_FILE
+            assert_no_pending(
+                library.workspace_root, [library.database_path], library_id=library.library_id,
+                staging_precondition=lambda: terminal_staging_is_qualified(
+                    DATABASE_FILE, REGISTRY_DATABASE_FILE, library.workspace_root, LOG_PATH,
+                ),
+            )
         except RootOperationError as error:
             messages.append("Schließe laufende Vorgänge oder offene Wiederherstellungen ab.")
             messages.append(str(error))

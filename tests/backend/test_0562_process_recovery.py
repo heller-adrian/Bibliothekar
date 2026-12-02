@@ -794,7 +794,11 @@ def test_0562_legacy_discard_fence_recovers_without_touching_import(discard_reco
     evidence, case, data = new_case(discard_recovery_workspace, 'import', 'legacy-discard-fence')
     cancelled = invoke(case, 'cancel_during_source_manifest', 'none', evidence / 'cancel')
     assert cancelled['returncode'] == 0, cancelled
-    assert cancelled['result']['result']['stage'] == 'staging_retained', cancelled
+    assert cancelled['result']['result']['stage'] == 'cancelled', cancelled
+    from app.import_recovery import LEGACY_CANCEL_MESSAGE
+    with closing(sqlite3.connect(case / 'kamera.sqlite3')) as conn, conn:
+        conn.execute("UPDATE jobs SET stage='staging_retained',history_hidden=0,error_message=? WHERE id='J'",
+                     (LEGACY_CANCEL_MESSAGE,))
     workspace = Path(data['workspace'])
     if native_root := os.environ.get('ADOPTION_ZFS_ROOT'):
         assert workspace.is_relative_to(Path(native_root))
@@ -815,6 +819,7 @@ def test_0562_legacy_discard_fence_recovers_without_touching_import(discard_reco
     assert not pending.exists()
     [receipt] = list(case.rglob('import-cleanup-refused-*.json'))
     assert json.loads(receipt.read_text())['reservation'] == original_record
+    assert invoke(case, 'adoption_blockers', 'none', evidence / 'adoption')['result']['result'] == []
     after = snapshot(case, evidence / 'after-discard.json')
     checks_sql(after)
     assert business_rows(before) == business_rows(after)
@@ -860,7 +865,7 @@ def test_0562_discard_empty_import_completes(tmp_path):
 def test_0562_repeat_same_source_after_cancelled_metadata_registration(tmp_path):
     evidence, case, data = new_case(tmp_path, 'import', 'repeat-after-cancel')
     cancelled = invoke(case, 'cancel_after_import_metadata', 'none', evidence / 'cancel')
-    assert cancelled['result']['result']['stage'] == 'staging_retained', cancelled
+    assert cancelled['result']['result']['stage'] == 'cancelled', cancelled
     assert not list(case.rglob('move-journal.json'))
     before = snapshot(case, evidence / 'before-repeat.json')
     [prior] = db_rows(before, 'source_backups', 'registry.sqlite3')
@@ -876,3 +881,67 @@ def test_0562_repeat_same_source_after_cancelled_metadata_registration(tmp_path)
     assert backups['main:J2']['source_identity'] == 'reimport:J2:' + prior['source_identity']
     assert all(hash_file(case / 'card' / name) == digest for name, digest in data['expected'].items())
     assert not list(case.rglob('operation-*.json'))
+
+
+@pytest.mark.parametrize('profile', ['nas-only', 'nas-with-helper', 'sd'])
+def test_0562_early_cancellation_removes_history_and_releases_adoption(discard_recovery_workspace, monkeypatch, profile):
+    monkeypatch.setenv('AUDIT_IMPORT_PROFILE', profile)
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'cancel-source-manifest-' + profile)
+    result = invoke(case, 'cancel_during_source_manifest', 'none', evidence / 'cancel')
+    assert result['returncode'] == 0, result
+    job = result['result']['result']
+    assert job['stage'] == 'cancelled' and job['error_message'] is None, job
+    staged = Path(data['workspace']) / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    [protocol] = staged.rglob('status.json')
+    digest = hash_file(protocol)
+    restarted = invoke(case, 'startup', 'none', evidence / 'restart')
+    assert restarted['result']['result']['operation_health']['writes_allowed'] is True, restarted
+    history = invoke(case, 'discard_history', 'none', evidence / 'history')
+    assert history['result']['result']['total'] == 0
+    assert invoke(case, 'adoption_blockers', 'none', evidence / 'blockers')['result']['result'] == []
+    assert hash_file(protocol) == digest
+    (staged / 'unexpected.JPG').write_bytes(b'unowned foreign file')
+    blocked = invoke(case, 'adoption_blockers', 'none', evidence / 'foreign-blocker')
+    assert any('Ungeklärtes Import-Staging' in line for line in blocked['result']['result']), blocked
+
+
+def test_0562_late_cancellation_keeps_committed_import_completed(tmp_path):
+    evidence, case, data = new_case(tmp_path, 'import', 'late-import-cancel')
+    result = invoke(case, 'cancel_after_import_publication', 'none', evidence / 'cancel')
+    assert result['returncode'] == 0, result
+    job = result['result']['result']
+    assert job['state'] == 'completed' and job['error_message'] is None, job
+    assert job['result']['organization']['file_count'] == len(data['expected'])
+    journal = json.loads((case / 'logs' / 'backups' / 'J' / 'move-journal.json').read_text())
+    for item in journal['files']:
+        assert hash_file(Path(journal['root']) / item['destination_relative_path']) == item['sha256']
+    assert not list((case / 'logs' / 'import-cancellations').glob('J.*'))
+    assert not list(case.rglob('operation-*.json'))
+
+
+def test_0562_interrupted_publication_cancels_with_verified_rollback(discard_recovery_workspace):
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'cancel-during-publication')
+    result = invoke(case, 'cancel_during_import_publication', 'none', evidence / 'cancel')
+    assert result['returncode'] == 0, result
+    job = result['result']['result']
+    assert job['stage'] == 'cancelled' and job['error_message'] is None, job
+    staged = Path(data['workspace']) / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    journal = json.loads((staged / 'move-journal.json').read_text())
+    for item in journal['files']:
+        assert hash_file(staged / 'Original' / item['source_relative_path']) == item['sha256']
+        assert not (Path(journal['root']) / item['destination_relative_path']).exists()
+    assert invoke(case, 'adoption_blockers', 'none', evidence / 'blockers')['result']['result'] == []
+    assert not list(case.rglob('operation-*.json'))
+    assert all(hash_file(case / 'card' / name) == digest for name, digest in data['expected'].items())
+
+
+def test_0562_cancel_terminal_record_releases_original_worker_after_restart(tmp_path):
+    evidence, case, _ = new_case(tmp_path, 'import', 'cancel-terminal-worker-restart')
+    invoke(case, 'cancel_during_source_manifest', 'cancel.terminal_record', evidence / 'kill', kill=True)
+    assert len(list(case.rglob('operation-*.json'))) == 1
+    restarted = invoke(case, 'startup', 'none', evidence / 'startup')
+    assert restarted['returncode'] == 0, restarted
+    assert restarted['result']['result']['operation_health']['writes_allowed'] is True, restarted
+    assert not list(case.rglob('operation-*.json'))
+    assert len(list(case.rglob('import-cancelled-*.json'))) == 1
+    assert invoke(case, 'discard_history', 'none', evidence / 'history')['result']['result']['total'] == 0

@@ -1961,8 +1961,6 @@ def process_claimed_job(
                         else None
                     ),
                 )
-            if operation == "folder_import" and _import_cancel_requested(job_id):
-                raise ImportCancelled("Import wurde vom Nutzer abgebrochen.")
             organization = result.get("organization", {})
             if str(job.get("trigger_type") or "") in {"approved_sd", "usb_key"}:
                 set_job_source_volume_label(
@@ -2158,6 +2156,8 @@ def process_claimed_job(
             ),
         )
 
+        if operation == 'folder_import':
+            _clear_import_cancel(job_id)
         if operation == 'folder_import' and result.get('recovered'):
             from app.import_recovery import retain_completed_evidence
             retain_completed_evidence(database_file,REGISTRY_DATABASE_FILE,workspace_path,LOG_PATH,job_id)
@@ -2210,11 +2210,24 @@ def process_claimed_job(
                 )
 
     except ImportCancelled:
-        # Cancellation stops execution. It never deletes copied originals or
-        # immutable provenance; the history UI offers qualified continuation.
+        from app.import_recovery import LEGACY_CANCEL_MESSAGE, import_staging_is_passive
         try:
-            fail_job(database_file,job_id,stage='staging_retained',
-                     error_message='Import cancelled; staged copies and source history were retained for review.')
+            if operation == 'folder_import' and import_staging_is_passive(
+                database_file, REGISTRY_DATABASE_FILE, workspace_path, LOG_PATH, job_id,
+                worker_cancelled=True,
+            ):
+                with database_connection(database_file) as connection:
+                    now = datetime.now(timezone.utc).isoformat()
+                    changed = connection.execute(
+                        """UPDATE jobs SET state='failed',stage='cancelled',history_hidden=1,
+                           error_message=NULL,progress_message=?,updated_at=?,finished_at=?
+                           WHERE id=? AND state IN ('copying','verifying','backup_verified','analyzing_metadata','organizing')""",
+                        ('Import abgebrochen.', now, now, job_id),
+                    ).rowcount
+                    if changed != 1:
+                        raise RuntimeError('Importzustand hat sich während des Abbruchs geändert.')
+            else:
+                fail_job(database_file, job_id, stage='staging_retained', error_message=LEGACY_CANCEL_MESSAGE)
         finally:
             _clear_import_cancel(job_id)
         return
@@ -5504,15 +5517,24 @@ def api_cancel_import(job_id: str, force: bool = False) -> JSONResponse:
     job = get_job(DATABASE_FILE, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Import wurde nicht gefunden.")
-    if job.get("operation")=="sd_recheck":
+    if job.get("operation") == "sd_recheck":
         with database_connection(DATABASE_FILE) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            changed=connection.execute("UPDATE jobs SET state='failed',stage='cancelled',error_message=?,progress_message=? WHERE id=? AND operation='sd_recheck' AND state IN ('queued','copying','verifying')",
-                ("Prüfung abgebrochen. Keine Dateien verändert.","Prüfung abgebrochen. Keine Dateien verändert.",job_id)).rowcount
-        if changed:
-            _request_import_cancel(job_id)
-            return JSONResponse(status_code=202,content={"accepted":True,"cancelled":True})
-        raise HTTPException(status_code=409,detail="Prüfung ist bereits beendet. Einen vorgemerkten Import separat prüfen.")
+            current = connection.execute("SELECT state,stage FROM jobs WHERE id=? AND operation='sd_recheck'", (job_id,)).fetchone()
+            if current is None:
+                raise HTTPException(status_code=404, detail="Import nicht gefunden.")
+            if current["state"] in {"queued", "copying", "verifying"}:
+                if current["state"] != "queued":
+                    _request_import_cancel(job_id)
+                now = datetime.now(timezone.utc).isoformat()
+                connection.execute(
+                    """UPDATE jobs SET state='failed',stage='cancelled',error_message=NULL,progress_message=?,
+                       updated_at=?,finished_at=? WHERE id=?""",
+                    ("Prüfung abgebrochen. Keine Dateien verändert.", now, now, job_id),
+                )
+            elif current["stage"] != "cancelled":
+                raise HTTPException(status_code=409, detail="Prüfung ist bereits beendet. Einen vorgemerkten Import separat prüfen.")
+        return JSONResponse(status_code=202, content={"accepted": True, "cancelled": True})
     if (
         str(job.get("kind") or "") != "sd_import"
         or str(job.get("operation") or "") != "folder_import"
@@ -5551,6 +5573,11 @@ def api_cancel_import(job_id: str, force: bool = False) -> JSONResponse:
         "analyzing_metadata",
         "organizing",
     }:
+        if (job or {}).get("stage") in {"workspace_verification", "completed"}:
+            return JSONResponse(status_code=202, content={
+                "accepted": False, "cancelled": False,
+                "message": "Der Import wird bereits abgeschlossen.",
+            })
         if force:
             # Ein eskalierter Abbruch darf erst nach einer Wartefrist erfolgen.
             info = _import_cancel_info(job_id)
@@ -5573,10 +5600,14 @@ def api_cancel_import(job_id: str, force: bool = False) -> JSONResponse:
         )
 
     if state == "completed":
-        raise HTTPException(
-            status_code=409,
-            detail="Der Import ist bereits abgeschlossen und kann nicht mehr abgebrochen werden.",
-        )
+        return JSONResponse(status_code=202, content={
+            "accepted": False, "cancelled": False,
+            "message": "Der Import ist bereits abgeschlossen.",
+        })
+    if state == "failed" and (job or {}).get("stage") == "cancelled":
+        return JSONResponse(status_code=202, content={
+            "accepted": True, "cancelled": True, "message": "Import abgebrochen.",
+        })
     raise HTTPException(
         status_code=409,
         detail="Dieser Import kann in seinem aktuellen Zustand nicht abgebrochen werden.",
@@ -12751,7 +12782,8 @@ def index() -> str:
 
       const cancellable =
         job.operation === "folder_import"
-        && (job.state === "queued" || activeStates.has(job.state));
+        && (job.state === "queued" || activeStates.has(job.state))
+        && stageCode !== "workspace_verification" && stageCode !== "completed";
       const removableInterrupted =
         job.operation === "folder_import"
         && job.kind === "sd_import"
@@ -13490,7 +13522,7 @@ def index() -> str:
               throw new Error(data.detail || "Import konnte nicht abgebrochen werden.");
             }
             noticeElement.classList.remove("error-text");
-            noticeElement.textContent = data.message || "Abbruch wurde angefordert.";
+            noticeElement.textContent = importUiText(data.message || "Abbruch wurde angefordert.");
             await loadJobs();
           } catch (error) {
             showError(error);
@@ -13873,7 +13905,7 @@ def index() -> str:
           const task = await response.json();
           const active = !["completed","failed","interrupted"].includes(task.state);
           const percent = task.progress_total ? Math.round(100 * task.progress_current / task.progress_total) : 0;
-          noticeElement.classList.toggle("error-text", task.state === "failed" || task.state === "interrupted");
+          noticeElement.classList.toggle("error-text", task.stage !== "cancelled" && (task.state === "failed" || task.state === "interrupted"));
           const pendingMessage = sourceHelperEnabled ? "SD-Sicherung wird geprüft." : "Quellprüfung läuft.";
           noticeElement.textContent = importUiText(task.error_message || task.progress_message || pendingMessage)
             + (active ? " · " + percent + "%" : "");

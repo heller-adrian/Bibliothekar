@@ -171,6 +171,122 @@ def retain_completed_evidence(database, registry, workspace, logs, job_id):
         os.fsync(src);os.fsync(dst)
 
 
+LEGACY_CANCEL_MESSAGE = 'Import cancelled; staged copies and source history were retained for review.'
+
+
+def import_staging_is_passive(database, registry, workspace, logs, job_id, *, worker_cancelled=False):
+    """Check that a terminated import left only unpublished, retained evidence.
+
+    Incomplete staged copies are never consumed here. A move journal needs the
+    stronger inode and SHA-256 proof that every move was rolled back.
+    """
+    from contextlib import closing
+    import sqlite3
+    from app.import_cleanup import valid_job_id
+    from app.managed_directory_names import NAME_PAIRS
+    from app.operation_health import read_connection
+
+    if not valid_job_id(job_id):
+        return False
+    try:
+        with closing(read_connection(database)) as conn:
+            job = conn.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if (job is None or job['operation'] != 'folder_import' or job['kind'] != 'sd_import'
+                    or conn.execute("SELECT 1 FROM files WHERE job_id=? AND current_root_kind IS NOT 'job_root' LIMIT 1", (job_id,)).fetchone()
+                    or conn.execute('SELECT 1 FROM imported_source_files WHERE imported_job_id=? LIMIT 1', (job_id,)).fetchone()):
+                return False
+        if worker_cancelled:
+            if job['state'] not in {'copying', 'verifying', 'backup_verified', 'analyzing_metadata', 'organizing'}:
+                return False
+        elif job['state'] != 'failed':
+            return False
+        elif job['stage'] == 'staging_retained':
+            if job['error_message'] != LEGACY_CANCEL_MESSAGE:
+                return False
+        elif job['stage'] != 'cancelled' or job['error_message'] is not None:
+            if job['stage'] != 'failed' or not job['error_message']:
+                return False
+
+        stage = storage_paths(Path(workspace))['backup_root'] / '.incoming' / job_id
+        protocol_archive = Path(logs) / 'backups' / job_id
+        # Publication may already have reached its irreversible point if its
+        # permanent protocol exists. Let the original recovery path handle it.
+        if os.path.lexists(protocol_archive):
+            return False
+        with _parent(stage) as (parent, name):
+            staging_info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISDIR(staging_info.st_mode):
+            return False
+        journal = stage / 'move-journal.json'
+        if os.path.lexists(journal):
+            return qualify(database, registry, workspace, logs, job_id)['published_file_count'] == 0
+
+        children = {entry.name for entry in stage.iterdir()}
+        protocols = children.intersection(NAME_PAIRS['import_protocol'])
+        if len(protocols) != 1 or children - protocols - {'Original'}:
+            return False
+        protocol = stage / next(iter(protocols))
+        if protocol.is_symlink() or not protocol.is_dir():
+            return False
+        status = read_record(protocol / 'status.json')
+        if (status.get('job_id'), status.get('schema_version'), status.get('import_mode'),
+                status.get('source_path')) != (job_id, 3, 'folder', job['source_path']):
+            return False
+        lifecycle = status.get('lifecycle')
+        if lifecycle != {
+            'temporary_backup': str(stage / 'Original'), 'central_stock': str(stage.parent.parent),
+            'shared_workspace': None, 'protocol_archive': str(protocol_archive),
+        }:
+            return False
+        if job['stage'] == 'failed' and not worker_cancelled:
+            if (status.get('state'), status.get('stage'), status.get('error')) != (
+                'failed', 'failed', job['error_message'],
+            ):
+                return False
+        elif (status.get('state'), status.get('stage')) != ('running', 'starting'):
+            return False
+        for entry in protocol.iterdir():
+            if entry.name not in {'status.json', 'manifest.json', 'snapshot.json'}:
+                return False
+            if entry.name != 'status.json' and read_record(entry).get('job_id') != job_id:
+                return False
+        original = stage / 'Original'
+        if 'Original' in children:
+            if original.is_symlink() or not original.is_dir():
+                return False
+            manifest = read_record(protocol / 'manifest.json')
+            expected = {relative(item['relative_path']) for item in manifest['files']}
+            def raise_scan_error(error):
+                raise error
+
+            for directory, subdirs, files in os.walk(original, onerror=raise_scan_error):
+                for name in subdirs + files:
+                    path = Path(directory) / name
+                    info = path.lstat()
+                    if info.st_dev != staging_info.st_dev or not (
+                        stat.S_ISDIR(info.st_mode) or (
+                            stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                            and path.relative_to(original).as_posix() in expected
+                        )
+                    ):
+                        return False
+        return os.path.samestat(staging_info, stage.lstat())
+    except (OSError, sqlite3.Error, PipelineError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def terminal_staging_is_qualified(database, registry, workspace, logs):
+    """Admission for adoption only. Actual root relocation stays strict."""
+    incoming = storage_paths(Path(workspace))['backup_root'] / '.incoming'
+    if incoming.is_symlink() or not incoming.is_dir():
+        return False
+    try:
+        return all(import_staging_is_passive(database, registry, workspace, logs, child.name)
+                   for child in incoming.iterdir())
+    except OSError:
+        return False
+
+
 def retained_staging_is_qualified(database, registry, workspace, logs):
     """Only registry-only library lifecycle changes may use this predicate.
 
@@ -315,6 +431,24 @@ def pending_reservations(database, registry, workspace, logs):
                 raise PipelineError('import_recovery_bindings_changed: '+str(path))
             _check(bindings)
             relative(ids['job_id'])
+            from contextlib import closing
+            from app.operation_health import read_connection
+            with closing(read_connection(database)) as conn:
+                outcome = conn.execute('SELECT stage FROM jobs WHERE id=?', (ids['job_id'],)).fetchone()
+            if outcome is not None and outcome['stage'] == 'cancelled' and import_staging_is_passive(
+                database, registry, workspace, logs, ids['job_id'],
+            ):
+                receipt_path = parent / ('import-cancelled-' + nonce + '.json')
+                receipt = {'reservation': record, 'disposition': 'cancelled_with_unpublished_evidence'}
+                older = _read(receipt_path, None)
+                if older is not None and older != receipt:
+                    raise PipelineError('import_cancellation_receipt_changed: ' + str(receipt_path))
+                if older is None:
+                    _write(receipt_path, receipt)
+                path.unlink()
+                _sync(parent)
+                accepted.add(str(path))
+                continue
             candidates=[storage_paths(Path(workspace))['backup_root']/'.incoming'/ids['job_id']/'move-journal.json',
                         Path(logs)/'backups'/ids['job_id']/'move-journal.json']
             if not any(os.path.lexists(candidate) for candidate in candidates):
