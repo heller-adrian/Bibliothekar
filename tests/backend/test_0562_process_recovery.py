@@ -855,3 +855,24 @@ def test_0562_discard_empty_import_completes(tmp_path):
     assert not db_rows(after, 'jobs')
     for name, digest in data['expected'].items():
         assert hash_file(case / 'card' / name) == digest
+
+
+def test_0562_repeat_same_source_after_cancelled_metadata_registration(tmp_path):
+    evidence, case, data = new_case(tmp_path, 'import', 'repeat-after-cancel')
+    cancelled = invoke(case, 'cancel_after_import_metadata', 'none', evidence / 'cancel')
+    assert cancelled['result']['result']['stage'] == 'staging_retained', cancelled
+    assert not list(case.rglob('move-journal.json'))
+    before = snapshot(case, evidence / 'before-repeat.json')
+    [prior] = db_rows(before, 'source_backups', 'registry.sqlite3')
+    assert prior['backup_id'] == 'main:J'
+
+    repeated = invoke(case, 'repeat_import', 'none', evidence / 'repeat')
+    job = repeated['result']['result']
+    assert job['state'] == 'completed' and job['duplicate_of_job_id'] == 'J', job
+    assert job['result']['organization']['file_count'] == len(data['expected'])
+    after = snapshot(case, evidence / 'after-repeat.json'); checks_sql(after)
+    backups = {row['backup_id']: row for row in db_rows(after, 'source_backups', 'registry.sqlite3')}
+    assert backups['main:J'] == prior
+    assert backups['main:J2']['source_identity'] == 'reimport:J2:' + prior['source_identity']
+    assert all(hash_file(case / 'card' / name) == digest for name, digest in data['expected'].items())
+    assert not list(case.rglob('operation-*.json'))

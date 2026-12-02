@@ -1714,10 +1714,12 @@ def process_claimed_job(
             # The claimed job snapshot predates identity_callback and can have
             # a NULL source_signature (notably for queued Trash restores).
             measured_source_signature: str | None = None
+            reimport_of_job_id = job.get("duplicate_of_job_id")
+            checked_folder = bool((job.get("result") or {}).get("verified_folder_check"))
 
             def persist_identity(signature: str, fingerprint: str, checksums: set[str]) -> None:
-                nonlocal measured_source_signature
-                set_job_source_identity(
+                nonlocal measured_source_signature, reimport_of_job_id
+                persisted = set_job_source_identity(
                     database_file,
                     job_id,
                     source_signature=signature,
@@ -1725,6 +1727,7 @@ def process_claimed_job(
                     allow_completed_duplicate=(operation == "folder_import"),
                 )
                 measured_source_signature = signature
+                reimport_of_job_id = persisted.get("duplicate_of_job_id")
                 refresh_import_origins(checksums)
 
             def admit_families(
@@ -1747,7 +1750,7 @@ def process_claimed_job(
                     analysis=analysis,
                     checksums=checksums,
                     sizes=sizes,
-                    reimport_of_job_id=job.get("duplicate_of_job_id") if operation == "folder_import" else None,
+                    reimport_of_job_id=reimport_of_job_id if operation == "folder_import" else None,
                 )
                 allowed, blocked = admitted_family_keys(
                     inventory,
@@ -1780,7 +1783,6 @@ def process_claimed_job(
                 report_progress("verifying", "duplicate_check", 0, 0, message)
                 origin_rows = catalog_origins(database_file, REGISTRY_DATABASE_FILE,
                                               exclude_job_id=job_id, checksums=checksums)
-                checked_folder=bool((job.get("result") or {}).get("verified_folder_check"))
                 # After an explicitly confirmed storage loss, historical SHA
                 # is no longer evidence of a retained copy. Verify matching
                 # bytes across all registered catalogues (also for SD imports).
@@ -1788,7 +1790,7 @@ def process_claimed_job(
                 replacement_state = _read(_control_location(WORKSPACE_PATH)/'state.json',{})
                 loss_confirmed = bool(replacement_state.get('storage_replacements'))
                 verify_copies = loss_confirmed or (
-                    operation == "folder_import" and (job.get("duplicate_of_job_id") or checked_folder)
+                    operation == "folder_import" and (reimport_of_job_id or checked_folder)
                 )
                 if origin_rows and verify_copies:
                     from app.source_reimport import retained_origins
@@ -1858,11 +1860,7 @@ def process_claimed_job(
             # verified-lost historical catalogue row as a physical collision.
             # refresh_import_origins() has verified present SHA-256 copies.
             # Ordinary imports still honor the full same-second history.
-            repairing_missing_backup = (
-                operation == "folder_import"
-                and bool(job.get("duplicate_of_job_id") or
-                         (job.get("result") or {}).get("verified_folder_check"))
-            )
+            checked_folder = bool((job.get("result") or {}).get("verified_folder_check"))
             # A captured snapshot here is too early: persist_identity()
             # refreshes imported_sha256 only after source hashing, inside the
             # worker. Resolve the verified copy set lazily in the callback.
@@ -1919,7 +1917,7 @@ def process_claimed_job(
                 digests = known_second_tokens.get(
                     (capture_second[:19], camera_token.casefold()), set()
                 )
-                if repairing_missing_backup:
+                if operation == "folder_import" and (reimport_of_job_id or checked_folder):
                     # Only a positively established absence releases an old
                     # name. Unrelated captures retain their catalogue names.
                     return bool(digests - missing_source_hashes)
@@ -5242,16 +5240,21 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
 
 # Der Import-/Prüfverlauf ist eine separate, paginierte Anzeige und verändert
 # weder die Sicherungsdateien noch die fachlichen Auftragszustände.
+_IMPORT_HISTORY_JOBS = """(operation IN ('folder_import', 'metadata_fixture_analysis', 'sd_import')
+    OR (operation='legacy_simulation' AND kind IN ('sd_import','simulation')))"""
+
+
 @app.get("/api/import-history", tags=["Import"])
 def api_import_history(
     offset: int = 0, limit: int = 5, hidden: bool = False, count_only: bool = False,
 ) -> dict[str, Any]:
     offset = max(0, int(offset))
     limit = max(1, min(int(limit), 50))
-    where = """(operation IN ('folder_import', 'metadata_fixture_analysis', 'sd_import')
-                 OR (operation='legacy_simulation' AND kind IN ('sd_import','simulation')))
-                 AND operation NOT IN ('metadata_general_import','metadata_multiple_import')
-                 AND history_hidden=?"""
+    where = _IMPORT_HISTORY_JOBS + " AND history_hidden=?"
+    if hidden:
+        # Only completed imports are reversibly hidden. Failed imports marked
+        # as hidden are dismissed from the history, including this drawer.
+        where += " AND state='completed'"
     with database_connection(DATABASE_FILE) as conn:
         total = int(conn.execute(
             "SELECT COUNT(*) FROM jobs WHERE " + where, (int(hidden),)
@@ -5325,23 +5328,35 @@ def api_import_history_visibility(job_id: str, payload: dict[str, Any]) -> dict[
     if not isinstance(hidden, bool):
         raise HTTPException(status_code=422, detail="Sichtbarkeit muss true oder false sein.")
     with database_connection(DATABASE_FILE) as conn:
-        row = conn.execute(
-            "SELECT id, operation, kind, state FROM jobs WHERE id=?", (job_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Import nicht gefunden.")
-        if not (
-            row["operation"] in ("folder_import", "metadata_fixture_analysis", "sd_import")
-            or (row["operation"] == "legacy_simulation" and row["kind"] in ("sd_import","simulation"))
-        ):
-            raise HTTPException(status_code=409, detail="Dieser Auftrag ist kein Importverlauf.")
-        if hidden and row["state"] != "completed":
-            raise HTTPException(status_code=409, detail="Nur abgeschlossene Importe ausblenden.")
-        conn.execute(
-            "UPDATE jobs SET history_hidden=? WHERE id=?", (int(hidden), job_id)
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        if _import_history_job_state(conn, job_id) != "completed":
+            raise HTTPException(status_code=409, detail="Nur abgeschlossene Importe ein- oder ausblenden.")
+        conn.execute("UPDATE jobs SET history_hidden=? WHERE id=?", (int(hidden), job_id))
     view_cache.invalidate(DATABASE_FILE)
     return {"job_id": job_id, "hidden": hidden}
+
+
+def _import_history_job_state(conn, job_id: str) -> str:
+    row = conn.execute(
+        "SELECT state, " + _IMPORT_HISTORY_JOBS + " AS in_history FROM jobs WHERE id=?", (job_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Import nicht gefunden.")
+    if not row["in_history"]:
+        raise HTTPException(status_code=409, detail="Dieser Auftrag ist kein Importverlauf.")
+    return row["state"]
+
+
+@app.delete("/api/import-history/{job_id}", tags=["Import"])
+@_root_request
+def api_dismiss_import_history(job_id: str) -> dict[str, Any]:
+    with database_connection(DATABASE_FILE) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _import_history_job_state(conn, job_id) not in {"failed", "interrupted"}:
+            raise HTTPException(status_code=409, detail="Nur fehlgeschlagene oder unterbrochene Importe können aus dem Verlauf entfernt werden.")
+        conn.execute("UPDATE jobs SET history_hidden=1 WHERE id=?", (job_id,))
+    view_cache.invalidate(DATABASE_FILE)
+    return {"job_id": job_id, "removed_from_history": True}
 
 
 @app.post('/api/jobs/{job_id}/import-recovery', tags=['Import'])
@@ -5365,7 +5380,7 @@ def api_import_recovery(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                 row=c.execute("SELECT result_json FROM jobs WHERE id=? AND state IN ('failed','interrupted')",(job_id,)).fetchone()
                 if row is None:raise ValueError('import_recovery_job_changed')
                 result=json.loads(row['result_json'] or '{}');result['import_recovery']='resume'
-                c.execute("UPDATE jobs SET state='queued',stage='recovery_queued',error_message=NULL,result_json=?,progress_message=? WHERE id=?",
+                c.execute("UPDATE jobs SET state='queued',stage='recovery_queued',history_hidden=0,error_message=NULL,result_json=?,progress_message=? WHERE id=?",
                     (json.dumps(result),'Verified original import queued for continuation.',job_id))
             from app import operation_health
             if not operation_health.inspect(WORKSPACE_PATH)['writes_allowed']:
@@ -12741,6 +12756,10 @@ def index() -> str:
         job.operation === "folder_import"
         && job.kind === "sd_import"
         && (job.state === "interrupted" || job.state === "failed");
+      const cleanupAvailable = removableInterrupted && !job.import_recovery_available && !job.import_discard_blocked;
+      const dismissAction = (job.state === "failed" || job.state === "interrupted") && !cleanupAvailable
+        ? `<button type="button" class="secondary" data-history-dismiss="${escapeHtml(jobId)}">${bk0511ImportLabel("Aus Verlauf entfernen", "Remove from history")}</button>`
+        : "";
       const completedBackup =
         job.operation === "folder_import"
         && job.kind === "sd_import"
@@ -12875,7 +12894,7 @@ def index() -> str:
         ? `<button type="button" class="secondary" data-history-unhide="${escapeHtml(jobId)}">Wieder einblenden</button>`
         : (isDone
           ? `${completedBackup ? backupActions : ""}<button type="button" class="secondary" data-history-hide="${escapeHtml(jobId)}">Ausblenden</button>`
-          : backupActions);
+          : `${backupActions}${dismissAction}`);
       return `
         <article class="bk-history-row" data-history-row="${escapeHtml(jobId)}">
           <div class="bk-history-strip">
@@ -13422,6 +13441,38 @@ def index() -> str:
             await loadJobs();
             if(hiddenHistoryOpen) await loadHiddenHistory();
           }catch(error){showError(error);button.disabled = false;}
+        });
+      }
+      for (const button of host.querySelectorAll("[data-history-dismiss]")) {
+        button.addEventListener("click", async () => {
+          const id = button.dataset.historyDismiss;
+          button.disabled = true;
+          try {
+            const confirmed = await window.BibliothekarI18n.confirmAsync(bk0511ImportLabel(
+              "Diesen Import dauerhaft aus dem Verlauf entfernen? Arbeitskopien und Protokolle bleiben erhalten.",
+              "Permanently remove this import from history? Working copies and logs will be kept."
+            ));
+            if (!confirmed) return;
+            const response = await fetch(`/api/import-history/${encodeURIComponent(id)}`, {method:"DELETE"});
+            if (!response.ok) {
+              const result = await response.json();
+              throw new Error(importUiText(result.detail || "Import konnte nicht entfernt werden."));
+            }
+            openHistoryIds.delete(id);
+            ++importHistoryRequestId;
+            if (jobHistoryJobs.some(job => String(job.id) === id)) {
+              jobHistoryJobs = jobHistoryJobs.filter(job => String(job.id) !== id);
+              jobHistoryTotal = Math.max(0, jobHistoryTotal - 1);
+            }
+            renderJobHistory(openJobDetailKeys());
+            noticeElement.classList.remove("error-text");
+            noticeElement.textContent = bk0511ImportLabel("Import aus dem Verlauf entfernt.", "Import removed from history.");
+            await loadJobs();
+          } catch (error) {
+            showError(error);
+          } finally {
+            button.disabled = false;
+          }
         });
       }
       for (const button of host.querySelectorAll("[data-cancel-import]")) {

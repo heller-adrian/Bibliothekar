@@ -524,6 +524,20 @@ def set_job_source_identity(
         )
         if duplicate is not None:
             connection.execute("UPDATE jobs SET duplicate_of_job_id=? WHERE id=?",(duplicate["id"],job_id))
+        elif allow_completed_duplicate:
+            # Terminal attempts can already own this physical source tuple in
+            # the registry. Keep that provenance and namespace the new attempt.
+            connection.execute(
+                """UPDATE jobs AS current SET duplicate_of_job_id = (
+                       SELECT previous.id FROM jobs AS previous
+                       WHERE previous.id <> current.id AND previous.operation = 'folder_import'
+                         AND previous.source_path = current.source_path
+                         AND previous.source_signature = current.source_signature
+                         AND previous.state IN ('failed', 'interrupted', 'completed')
+                       ORDER BY previous.created_at, previous.id LIMIT 1
+                   ) WHERE current.id = ? AND current.duplicate_of_job_id IS NULL""",
+                (job_id,),
+            )
     if duplicate is not None:
         raise DatabaseError("Diese Quelle wird bereits verarbeitet: " + str(duplicate["id"]))
     job = get_job(database_path, job_id)

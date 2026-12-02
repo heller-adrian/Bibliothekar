@@ -617,6 +617,19 @@ try:
             folder_import.source_manifest=cancel_manifest
             operate(data['kind'])
             result=get_job(DB, 'J')
+        elif action=='cancel_after_import_metadata':
+            persist=main.store_metadata_analysis
+            def cancel_after_persist(*args, **kwargs):
+                result=persist(*args, **kwargs)
+                main._request_import_cancel('J')
+                return result
+            main.store_metadata_analysis=cancel_after_persist
+            operate(data['kind'])
+            result=get_job(DB, 'J')
+        elif action=='repeat_import':
+            create_job(DB,job_id='J2',kind='sd_import',trigger_type='approved_sd',operation='folder_import',source_path=str(case/'card'))
+            operate(data['kind'])
+            result=get_job(DB, 'J2')
         elif action=='discard_legacy_refusal':
             from app import import_cleanup, root_operations as ro
             def legacy_refusal(job_id):
