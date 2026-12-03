@@ -978,3 +978,87 @@ def test_0562_cancel_terminal_record_releases_original_worker_after_restart(tmp_
     assert not list(case.rglob('operation-*.json'))
     assert len(list(case.rglob('import-cancelled-*.json'))) == 1
     assert invoke(case, 'discard_history', 'none', evidence / 'history')['result']['result']['total'] == 0
+
+
+@pytest.mark.parametrize('boundary', ['clean', 'cancel.fat_missing', 'cancel.foreign_staging',
+                                     'cancel.after_cleanup_unlink'])
+def test_rc9_sd_partial_copy_cancellation(discard_recovery_workspace, monkeypatch, boundary):
+    import shutil
+    from contextlib import contextmanager
+
+    @contextmanager
+    def card_mount(root):
+        if not os.environ.get('ADOPTION_ZFS_ROOT'):
+            yield
+            return
+        image = root.with_suffix('.fat')
+        image.touch()
+        with image.open('r+b') as handle:
+            handle.truncate(32 * 1024**2)
+        originals = root.rename(root.with_name('before-fat'))
+        root.mkdir()
+        subprocess.run(['mkfs.vfat', '-F', '16', str(image)], check=True)
+        opts = f'loop,nosuid,nodev,noexec,uid={os.getuid()},gid={os.getgid()}'
+        def mount(mode):
+            subprocess.run(['sudo', 'mount', '-t', 'vfat', '-o', opts + ',' + mode, str(image), str(root)], check=True)
+        mount('rw')
+        try:
+            shutil.copytree(originals, root, dirs_exist_ok=True)
+        finally:
+            subprocess.run(['sudo', 'umount', str(root)], check=True)
+        digest = hash_file(image)
+        mount('ro')
+        try:
+            mounted = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE,OPTIONS', '-T', str(root)], text=True)
+            kind, options = mounted.strip().split(maxsplit=1)
+            assert kind == 'vfat' and 'ro' in options.split(',')
+            yield
+        finally:
+            if os.path.ismount(root):
+                subprocess.run(['sudo', 'umount', str(root)], check=True)
+            assert hash_file(image) == digest
+
+    monkeypatch.setenv('AUDIT_IMPORT_PROFILE', 'sd')
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'rc9-' + boundary)
+    card = case / 'card'
+    activity = card / 'ACTIVITY'
+    activity.mkdir()
+    (activity / '26091500.LOG').write_bytes(b'H:"XLOG",VER:"0001",MFR:"FUJIFILM",MDL:"X-H2S"\n')
+    workspace = Path(data['workspace'])
+    if os.environ.get('ADOPTION_ZFS_ROOT'):
+        assert subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '-T', str(workspace)], text=True).strip() == 'zfs'
+    stage = workspace / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    restart = boundary == 'cancel.after_cleanup_unlink'
+    clean = boundary == 'clean' or restart
+    control = evidence / 'cancel'
+    with card_mount(card):
+        result = invoke(case, 'cancel_during_copy', boundary, control, kill=restart)
+        partial = json.loads((control / 'partial.json').read_text())
+        assert 0 < partial['bytes'] < partial['size']
+        assert set(partial['files']) == set(data['expected'])
+        if restart:
+            assert stage.is_dir() and len(list(case.rglob('operation-*.json'))) == 1
+            result = invoke(case, 'startup', 'none', evidence / 'restart')
+            assert result['result']['result']['operation_health']['writes_allowed'] is True, result
+        assert result['returncode'] == 0, result
+        if boundary != 'cancel.fat_missing':
+            assert all(hash_file(card / name) == digest for name, digest in data['expected'].items())
+    with closing(sqlite3.connect(data['db'])) as conn:
+        phase, result_json = conn.execute("SELECT stage,result_json FROM jobs WHERE id='J'").fetchone()
+    outcome = json.loads(result_json)['import_cancellation']
+    logs = [json.loads(line) for line in (case/'logs'/'jobs.jsonl').read_text().splitlines()]
+    assert logs[-1]['import_cancellation'] == outcome
+    assert outcome['outcome'] == ('cleaned' if clean else 'retained')
+    assert phase == ('cancelled' if clean else 'staging_retained')
+    assert stage.exists() != clean
+    history = invoke(case, 'discard_history', 'none', evidence / 'history')['result']['result']
+    if clean:
+        assert history['total'] == 0 and history['recent_cleaned_import']['id'] == 'J'
+    else:
+        expected_reason = ('No such file or directory' if boundary == 'cancel.fat_missing'
+                           else 'Unexpected or missing entry in the staging root')
+        assert expected_reason in outcome['reason']
+        assert history['jobs'][0]['result']['import_cancellation'] == outcome
+        assert (stage/'Original'/sorted(data['expected'])[0]).stat().st_size == partial['bytes']
+    if boundary == 'cancel.foreign_staging':
+        assert (stage/'foreign.JPG').read_bytes() == b'foreign'

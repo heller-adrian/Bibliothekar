@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any, Literal
@@ -1436,14 +1436,16 @@ def process_claimed_job(
 
         if operation == "sd_recheck":
             from app import sd_recheck
+            sd_card = not (job.get("result") or {}).get("source_root_key")
             try:
                 preflight_folder_import(Path(job["source_path"]), workspace_path, pool_probe_path,
                     processing_buffer_percent=int(storage.get("processing_buffer_percent",10)),
-                    safety_reserve_gib=int(storage.get("safety_reserve_gib",20)))
+                    safety_reserve_gib=int(storage.get("safety_reserve_gib",20)), sd_card=sd_card)
                 sd_recheck.run(database_file, REGISTRY_DATABASE_FILE, job,
                     source_root=_safe_root((job.get("result") or {}).get("source_root_key", "removable")),
                     origins=lambda database: sd_recheck.catalog_origins(database, REGISTRY_DATABASE_FILE),
-                    signature=quick_source_signature, stop=lambda: WORKER_STOP.is_set() or _import_cancel_requested(job_id))
+                    signature=(lambda path: quick_source_signature(path, sd_card=True)) if sd_card else quick_source_signature,
+                    stop=lambda: WORKER_STOP.is_set() or _import_cancel_requested(job_id))
             except InterruptedError as error:
                 with database_connection(database_file) as connection:
                     connection.execute("UPDATE jobs SET state='interrupted',stage='interrupted_after_restart',"
@@ -1968,6 +1970,7 @@ def process_claimed_job(
                         else None
                     ),
                     staged_file_callback=remember_staged if operation == "folder_import" else None,
+                    sd_card=job.get("trigger_type") == "approved_sd",
                 )
             organization = result.get("organization", {})
             if str(job.get("trigger_type") or "") in {"approved_sd", "usb_key"}:
@@ -2219,7 +2222,6 @@ def process_claimed_job(
 
     except ImportCancelled:
         from app import import_cancellation
-        from app.import_recovery import LEGACY_CANCEL_MESSAGE
         try:
             try:
                 cleanup = import_cancellation.prepare(
@@ -2228,9 +2230,9 @@ def process_claimed_job(
                 )
             except (OSError, PipelineError) as error:
                 print('Import cancellation kept staging:', job_id, str(error), flush=True)
-                fail_job(database_file, job_id, stage='staging_retained', error_message=LEGACY_CANCEL_MESSAGE)
+                import_cancellation.mark_cancelled(database_file, job_id, logs=LOG_PATH, refusal=error)
             else:
-                import_cancellation.discard(database_file, job_id, *cleanup)
+                import_cancellation.discard(database_file, job_id, *cleanup, logs=LOG_PATH)
         finally:
             _clear_import_cancel(job_id)
         return
@@ -4828,7 +4830,8 @@ def source_device_id_for_path(path: Path, root_key: str, root: Path) -> str | No
     return relative.parts[0] if relative.parts else None
 
 
-def import_source_summary(path: Path, root_key: str, root: Path, *, preview: bool = False) -> dict[str, Any]:
+def import_source_summary(path: Path, root_key: str, root: Path, *, preview: bool = False,
+                          sd_card: bool = False) -> dict[str, Any]:
     relative = path.relative_to(root).as_posix() or "."
     file_count = 0
     media_count = 0
@@ -4860,7 +4863,7 @@ def import_source_summary(path: Path, root_key: str, root: Path, *, preview: boo
         file_count += 1
         total_size += size
         relative_item = item.relative_to(path).as_posix()
-        if should_ignore_source_path(path, item) or item.suffix.lower() not in MEDIA_SOURCE_EXTENSIONS:
+        if should_ignore_source_path(path, item, sd_card=sd_card) or item.suffix.lower() not in MEDIA_SOURCE_EXTENSIONS:
             ignored_fast += 1
             continue
         media_count += 1
@@ -4882,7 +4885,7 @@ def import_source_summary(path: Path, root_key: str, root: Path, *, preview: boo
         # The browser only displays these counts. Import admission always
         # does its own source and catalogue verification in the worker.
         return counts
-    signature = quick_source_signature(path)
+    signature = quick_source_signature(path, sd_card=True) if sd_card else quick_source_signature(path)
     duplicate = find_folder_import_by_identity(
         DATABASE_FILE,
         source_signature=signature,
@@ -5054,13 +5057,14 @@ def api_source_folders(root_key: str = "nas", relative_path: str = ".") -> dict[
 
 
 @app.get("/api/source-folder-summary", tags=["Import"])
-def api_source_folder_summary(root_key: str = "nas", relative_path: str = ".", preview: bool = False) -> dict[str, Any]:
+def api_source_folder_summary(root_key: str = "nas", relative_path: str = ".", preview: bool = False,
+                              sd_card: bool = False) -> dict[str, Any]:
     """Return statistics for the selected folder, not a discovered backup."""
     root = _safe_root(root_key)
     source = resolve_import_source(relative_path, root_key)
     if source == root:
         raise HTTPException(status_code=422, detail="Bitte einen einzelnen Quellordner auswählen.")
-    return import_source_summary(source, root_key, root, preview=preview)
+    return import_source_summary(source, root_key, root, preview=preview, sd_card=sd_card and root_key == "removable")
 
 
 def _folder_import_runtime_blocker() -> str | None:
@@ -5172,10 +5176,11 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
             source, WORKSPACE_PATH, WORKSPACE_PATH,
             processing_buffer_percent=int(storage.get("processing_buffer_percent", 10)),
             safety_reserve_gib=int(storage.get("safety_reserve_gib", 20)),
+            sd_card=True,
         )
     except (PipelineError, OSError, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    source_signature = quick_source_signature(source)
+    source_signature = quick_source_signature(source, sd_card=True)
     duplicate = find_folder_import_by_identity(
         DATABASE_FILE,
         source_signature=source_signature,
@@ -5186,7 +5191,7 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
     # explicitly not an integrity check; the confirmed path below remains strict.
     if (not confirmed and root_key == "removable" and payload.get("source_mode") == "sd_card"
             and source_device_id and (duplicate is None or duplicate.get("state") == "completed")):
-        summary = import_source_summary(source, root_key, root)
+        summary = import_source_summary(source, root_key, root, sd_card=True)
         count = int(summary["media_file_count"])
         if (summary["has_import_history"] and count > 0
                 and summary["already_imported_file_count"] == count
@@ -5276,12 +5281,21 @@ def api_import_history(
         # Only completed imports are reversibly hidden. Failed imports marked
         # as hidden are dismissed from the history, including this drawer.
         where += " AND state='completed'"
+    cleaned = None
     with database_connection(DATABASE_FILE) as conn:
         total = int(conn.execute(
             "SELECT COUNT(*) FROM jobs WHERE " + where, (int(hidden),)
         ).fetchone()[0])
         if count_only:
             return {"jobs": [], "total": total, "has_more": False}
+        if not hidden and offset == 0:
+            recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+            cleaned = conn.execute(
+                """SELECT id, source_volume_label FROM jobs
+                   WHERE operation='folder_import' AND stage='cancelled' AND finished_at>=?
+                     AND json_extract(result_json, '$.import_cancellation.outcome')='cleaned'
+                   ORDER BY finished_at DESC, id DESC LIMIT 1""", (recent,),
+            ).fetchone()
         ids = [
             str(row[0]) for row in conn.execute(
                 "SELECT id FROM jobs WHERE " + where
@@ -5339,7 +5353,10 @@ def api_import_history(
         item['import_discard_blocked'] = bool(discard_blocker(DATABASE_FILE, staging, protocol, ident))
         item['import_recovery_available'] = valid_job_id(ident) and (
             (staging / 'move-journal.json').is_file() or (protocol / 'move-journal.json').is_file())
-    return {"jobs": rows, "total": total, "has_more": offset + len(rows) < total}
+    result = {"jobs": rows, "total": total, "has_more": offset + len(rows) < total}
+    if cleaned is not None:
+        result["recent_cleaned_import"] = dict(cleaned)
+    return result
 
 
 @app.post("/api/import-history/{job_id}/visibility", tags=["Import"])
@@ -12266,6 +12283,7 @@ def index() -> str:
     </div>
 
     <section>
+      <p class="notice" id="import-cancellation-result" role="status" hidden></p>
       <div class="bk-import-head">
         <h2 class="bk-title-help bk-import-history-title" role="button" tabindex="0" aria-expanded="false" aria-label="Hilfe zum Verlauf" data-bk-title-help data-help="Jeder Eintrag zeigt einen Importvorgang. Fortschritt und Status aktualisieren sich automatisch; technische Details bleiben ausklappbar.">Import- und Prüfverlauf</h2>
         <button class="bk-help" type="button" aria-label="Hilfe zum Verlauf" data-help="Jeder Eintrag zeigt einen Importvorgang. Fortschritt und Status aktualisieren sich automatisch; technische Details bleiben ausklappbar.">?</button>
@@ -12698,8 +12716,12 @@ def index() -> str:
     }
 
     function renderJob(job, isHidden=false) {
+      const cancellation = job.result?.import_cancellation;
+      const retainedCancellation = cancellation?.outcome === "retained";
       const state =
-        job.stage === "cancelled"
+        retainedCancellation
+        ? bk0511ImportLabel("Abgebrochen, Kopien zur Prüfung behalten", "Cancelled, copies kept for review")
+        : job.stage === "cancelled"
         ? "Abgebrochen"
         : (
           stateLabels[job.state]
@@ -12748,7 +12770,9 @@ def index() -> str:
         ?? null;
 
       const error =
-        job.error_message
+        retainedCancellation
+        ? `<div class="message">${escapeHtml(importUiText(cancellation.reason))}</div>`
+        : job.error_message
         ? `
           <div class="message error-text">
             ${escapeHtml(importUiText(job.error_message))}
@@ -13259,7 +13283,7 @@ def index() -> str:
       }
       sdSourceDetail.textContent = "Karteninhalt wird geprüft …";
       try {
-        const params = new URLSearchParams({root_key:"removable", relative_path:device.device_id});
+        const params = new URLSearchParams({root_key:"removable", relative_path:device.device_id, sd_card:"true"});
         const response = await fetch("/api/source-folder-summary?" + params, {cache:"no-store"});
         const source = await response.json();
         if (!response.ok) throw new Error(source.detail || "Karteninhalt konnte nicht geprüft werden.");
@@ -13642,19 +13666,20 @@ def index() -> str:
     }
 
     async function requestHistoryPages(hidden, count) {
-      let offset = 0, total = 0, jobs = [];
+      let offset = 0, total = 0, jobs = [], recentCleaned = null;
       do {
         const limit = Math.min(50, count - offset);
         const response = await fetch("/api/import-history?hidden=" + String(hidden)
           + "&limit=" + limit + "&offset=" + offset, {cache:"no-store"});
         if(!response.ok)throw new Error("Importverlauf konnte nicht geladen werden.");
         const part = await response.json();
+        if (offset === 0) recentCleaned = part.recent_cleaned_import || null;
         total = Number(part.total || 0);
         jobs.push(...(part.jobs || []));
         if(!part.jobs?.length || jobs.length >= total) break;
         offset = jobs.length;
       } while (offset < count);
-      return {jobs,total};
+      return {jobs,total,recentCleaned};
     }
 
     async function loadHiddenHistory() {
@@ -13705,6 +13730,13 @@ def index() -> str:
       jobHistoryJobs = data.jobs || [];
       jobHistoryTotal = Number(data.total || 0);
       hiddenHistoryTotal = hiddenCount;
+      const cancellationResult = document.getElementById("import-cancellation-result");
+      const cleaned = data.recentCleaned;
+      cancellationResult.hidden = !cleaned;
+      cancellationResult.textContent = cleaned
+        ? bk0511ImportLabel("Abgebrochen und bereinigt", "Cancelled and cleaned up")
+          + (cleaned.source_volume_label ? " · " + cleaned.source_volume_label : "")
+        : "";
       for(const job of jobHistoryJobs) {
         const id = String(job.id);
         const old = previous.get(id);

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path, PurePath
+import re
+import stat
 from typing import Iterator
 
 
@@ -49,12 +52,30 @@ def should_ignore_source_relative(relative: str | PurePath) -> bool:
     return False
 
 
-def should_ignore_source_path(root: Path, path: Path) -> bool:
+def _is_fujifilm_activity_log(relative: Path, path: Path) -> bool:
+    if (len(relative.parts) != 2 or relative.parts[0].casefold() != "activity"
+            or re.fullmatch(r"[0-9]{8}\.log", relative.name, re.IGNORECASE) is None):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            header = os.read(fd, 256).splitlines()
+        finally:
+            os.close(fd)
+    except OSError:
+        # An unreadable or uncertain file follows the ordinary source checks.
+        return False
+    return bool(header and header[0].startswith(b'H:"XLOG",') and b',MFR:"FUJIFILM",' in header[0])
+
+
+def should_ignore_source_path(root: Path, path: Path, *, sd_card: bool = False) -> bool:
     try:
         relative = path.relative_to(root)
     except ValueError:
         return False
-    return should_ignore_source_relative(relative)
+    return should_ignore_source_relative(relative) or (sd_card and _is_fujifilm_activity_log(relative, path))
 
 
 def iter_source_files(root: Path) -> Iterator[Path]:

@@ -147,7 +147,7 @@ def run(database, registry, job, *, source_root, origins, signature, stop=lambda
         progress('source_manifest',round(500*current/max(1,total)),source_message)
     revalidate=lambda:None
     if folder:entries,revalidate=folder_manifest(source,check,source_progress)
-    else:entries=source_manifest(source,cancellation_callback=check,bytes_progress_callback=source_progress)
+    else:entries=source_manifest(source,cancellation_callback=check,bytes_progress_callback=source_progress,sd_card=True)
     # Same media classification as the normal importer; do not drop XMP/RAW families.
     from app.folder_import import MEDIA_TYPES
     entries=[item for item in entries if item['media_type'] in MEDIA_TYPES]

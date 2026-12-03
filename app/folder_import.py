@@ -72,6 +72,7 @@ def preflight_folder_import(
     max_entries: int = 200000,
     cancellation_callback: CancellationCallback | None = None,
     allow_workspace_source: bool = False,
+    sd_card: bool = False,
 ) -> dict[str, int]:
     """Vor einer Jobannahme nur Dateigrößen ermitteln, niemals SHA-256 lesen.
 
@@ -109,7 +110,7 @@ def preflight_folder_import(
                 if item.is_symlink():
                     raise PipelineError("Symbolische Links sind als Importquelle nicht erlaubt.")
                 path = Path(item.path)
-                if should_ignore_source_path(source, path):
+                if should_ignore_source_path(source, path, sd_card=sd_card):
                     continue
                 if item.is_dir(follow_symlinks=False):
                     stack.append(path)
@@ -142,12 +143,14 @@ def preflight_folder_import(
 def quick_source_signature(
     source: Path,
     cancellation_callback: CancellationCallback | None = None,
+    *,
+    sd_card: bool = False,
 ) -> str:
     digest = hashlib.sha256()
     for path in sorted(source.rglob("*")):
         if cancellation_callback is not None and cancellation_callback():
             raise ImportCancelled("Import wurde vom Nutzer abgebrochen.")
-        if should_ignore_source_path(source, path):
+        if should_ignore_source_path(source, path, sd_card=sd_card):
             continue
         if path.is_symlink() or not path.is_file():
             continue
@@ -745,6 +748,7 @@ def run_folder_import_job(
     allow_workspace_source: bool = False,
     cancellation_callback: CancellationCallback | None = None,
     staged_file_callback: Callable[[Path, os.stat_result], None] | None = None,
+    sd_card: bool = False,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc).astimezone()
 
@@ -847,6 +851,7 @@ def run_folder_import_job(
             safety_reserve_gib=safety_reserve_gib,
             cancellation_callback=cancellation_callback,
             allow_workspace_source=allow_workspace_source,
+            sd_card=sd_card,
         )
         all_entries = source_manifest(
             source,
@@ -858,9 +863,10 @@ def run_folder_import_job(
                 "Quelldateien werden inventarisiert und per SHA-256 erfasst.",
             ),
             cancellation_callback=check_cancelled,
+            sd_card=sd_card,
         )
         check_cancelled()
-        source_signature = quick_source_signature(source, cancellation_callback)
+        source_signature = quick_source_signature(source, cancellation_callback, sd_card=sd_card)
         source_fingerprint = manifest_fingerprint(all_entries)
         if identity_callback is not None:
             identity_callback(source_signature, source_fingerprint, {entry["sha256"] for entry in all_entries})
@@ -1238,13 +1244,14 @@ def run_folder_import_job(
     except ImportCancelled:
         # The worker may qualify staging for cleanup after publication has
         # rolled back its owned moves. Without that proof keep the evidence.
-        append_log(log_dir, {
-            "time": datetime.now(timezone.utc).astimezone().isoformat(),
-            "job_id": job_id,
-            "state": "cancelled",
-            "stage": "cancelled",
-            "import_mode": "folder",
-        })
+        if staged_file_callback is None:
+            append_log(log_dir, {
+                "time": datetime.now(timezone.utc).astimezone().isoformat(),
+                "job_id": job_id,
+                "state": "cancelled",
+                "stage": "cancelled",
+                "import_mode": "folder",
+            })
         raise
     except Exception as error:
         failed_at = datetime.now(timezone.utc).astimezone().isoformat()

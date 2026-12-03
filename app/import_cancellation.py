@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -13,7 +14,7 @@ from app.import_publication import _parent
 from app.import_recovery import _catalogue_identity, import_staging_is_passive, read_record, relative
 from app.managed_directory_names import NAME_PAIRS
 from app.operation_health import read_connection
-from app.pipeline import PipelineError
+from app.pipeline import PipelineError, append_log
 from app.storage_config import storage_paths
 
 
@@ -133,7 +134,8 @@ def prepare(database, registry, workspace, logs, job_id, source, owned):
     if (record is None or record['_ephemeral'] or record['library'] != 'main'
             or record['database'] != str(Path(database).absolute()) or not valid_job_id(job_id)):
         raise PipelineError('Cancelled import has no durable worker reservation.')
-    if not import_staging_is_passive(database, registry, workspace, logs, job_id, worker_cancelled=True):
+    if not import_staging_is_passive(database, registry, workspace, logs, job_id,
+                                    worker_cancelled=True, explain=True):
         raise PipelineError('Cancelled import has unqualified staging or published files.')
     stage = storage_paths(Path(workspace))['backup_root'] / '.incoming' / job_id
     incoming, tree = _contents(stage)
@@ -168,7 +170,11 @@ def prepare(database, registry, workspace, logs, job_id, source, owned):
         if entry is None or identity[2] != stat.S_IFREG or identity[:2] != owned.get(stage / name):
             raise PipelineError('Unowned entry in cancelled import staging: ' + name)
         media[name] = {key: entry[key] for key in ('relative_path', 'size_bytes', 'sha256')}
-        source_stamps[name] = _verify_source_copy(source / relative(entry['relative_path']), stage / name, entry, identity)
+        source_relative = relative(entry['relative_path'])
+        try:
+            source_stamps[name] = _verify_source_copy(source / source_relative, stage / name, entry, identity)
+        except (OSError, PipelineError) as error:
+            raise PipelineError(f'{source_relative}: {error}') from error
     reservation = {key: value for key, value in record.items() if not key.startswith('_')}
     path = _intent_path(record['_parent'], reservation)
     intent = {'reservation': reservation, 'database_identity': _catalogue_identity(database),
@@ -178,12 +184,12 @@ def prepare(database, registry, workspace, logs, job_id, source, owned):
     return stage, path, intent, source_stamps
 
 
-def discard(database, job_id, stage, path, intent, source_stamps):
+def discard(database, job_id, stage, path, intent, source_stamps, *, logs=None):
     ro.validate_active_roots()
     ro._write(path, intent)
     _remove_proven_copies(stage, intent, ro.validate_active_roots, source_stamps)
     _finish_intent(path, intent)
-    mark_cancelled(database, job_id)
+    mark_cancelled(database, job_id, logs=logs)
 
 
 def _finish_intent(path, intent):
@@ -193,15 +199,30 @@ def _finish_intent(path, intent):
               | {'complete': True})
 
 
-def mark_cancelled(database, job_id):
+def mark_cancelled(database, job_id, *, logs=None, refusal=None):
+    from app.import_recovery import LEGACY_CANCEL_MESSAGE
+
     placeholders = ','.join('?' for _ in ACTIVE_STATES)
     now = utc_now_iso()
+    retained = refusal is not None
+    phase = 'staging_retained' if retained else 'cancelled'
+    outcome = {'outcome': 'retained' if retained else 'cleaned'}
+    if retained:
+        outcome['reason'] = str(refusal)
+    message = 'Abgebrochen, Kopien zur Prüfung behalten' if retained else 'Abgebrochen und bereinigt'
+    if logs is not None:
+        append_log(logs, {
+            'time': now, 'job_id': job_id, 'state': 'cancelled', 'stage': phase,
+            'import_mode': 'folder', 'import_cancellation': outcome,
+        })
     with database_connection(database) as connection:
         changed = connection.execute(
-            f"""UPDATE jobs SET state='failed',stage='cancelled',history_hidden=1,
-                error_message=NULL,progress_message=?,updated_at=?,finished_at=?
+            f"""UPDATE jobs SET state='failed',stage=?,history_hidden=?,
+                error_message=?,progress_message=?,updated_at=?,finished_at=?,
+                result_json=json_set(COALESCE(result_json, '{{}}'), '$.import_cancellation', json(?))
                 WHERE id=? AND operation='folder_import' AND state IN ({placeholders})""",
-            ('Import abgebrochen.', now, now, job_id, *ACTIVE_STATES),
+            (phase, int(not retained), LEGACY_CANCEL_MESSAGE if retained else None,
+             message, now, now, json.dumps(outcome), job_id, *ACTIVE_STATES),
         ).rowcount
         if changed != 1:
             raise PipelineError('Importzustand hat sich während des Abbruchs geändert.')
@@ -234,5 +255,5 @@ def resume(database, workspace, logs, parent, record):
         _remove_proven_copies(stage, intent, lambda: ro._check(record['bindings']))
         _finish_intent(path, intent)
     if job['stage'] != 'cancelled':
-        mark_cancelled(database, job_id)
+        mark_cancelled(database, job_id, logs=logs)
     return True

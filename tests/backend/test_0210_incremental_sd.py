@@ -198,3 +198,29 @@ def test_workspace_backup_picker_avoids_file_qualification(monkeypatch, tmp_path
     assert checked == []
     assert main.api_jobs(observe_workspace=False)['jobs'][0]['backup_delete_allowed']
     assert checked == ['import']
+
+
+def test_sd_import_skips_only_confirmed_fujifilm_activity_logs(tmp_path):
+    from app.folder_import import preflight_folder_import, quick_source_signature
+    from app.pipeline import source_manifest
+
+    card, workspace = tmp_path / 'card', tmp_path / 'workspace'
+    (card / 'ACTIVITY').mkdir(parents=True)
+    workspace.mkdir()
+    known = card / 'ACTIVITY' / '26091500.LOG'
+    header = b'H:"XLOG",VER:"0001",MFR:"FUJIFILM",MDL:"X-H2S"\n'
+    known.write_bytes(header)
+    kept = {'ACTIVITY/26091501.LOG', 'ACTIVITY/26091500.RAF', 'ACTIVITY/26091500.JPG',
+            'ACTIVITY/26091500.XMP', 'DCIM/ACTIVITY/26091500.LOG', 'DCIM/notes.LOG'}
+    for relative in kept:
+        item = card / relative
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_bytes(header if relative.startswith('DCIM/') else b'ordinary data')
+    assert {row['relative_path'] for row in source_manifest(card, sd_card=True)} == kept
+    assert {row['relative_path'] for row in source_manifest(card)} == kept | {'ACTIVITY/26091500.LOG'}
+    with_log = quick_source_signature(card, sd_card=True)
+    known.write_bytes(header + b'new camera activity')
+    assert quick_source_signature(card, sd_card=True) == with_log
+    size = preflight_folder_import(card, workspace, workspace, processing_buffer_percent=0,
+                                   safety_reserve_gib=0, sd_card=True)
+    assert size['source_bytes'] == sum((card / relative).stat().st_size for relative in kept)

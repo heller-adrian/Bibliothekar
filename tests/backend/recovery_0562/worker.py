@@ -1,6 +1,6 @@
 """External SIGKILL probe; repository sources are imported read-only."""
 from guards import *
-import asyncio, hashlib, importlib, signal, traceback, time
+import asyncio, hashlib, importlib, signal, subprocess, traceback, time
 
 case=Path(sys.argv[1]);action=sys.argv[2];boundary=sys.argv[3];control=Path(sys.argv[4])
 # These are generated test paths, never persisted project configuration.
@@ -609,12 +609,61 @@ try:
             except HTTPException as error:
                 result={'status_code':error.status_code,'detail':error.detail}
         elif action=='discard_history':result=main.api_import_history()
+        elif action=='cancel_during_copy':
+            from app import folder_import, import_cancellation
+            from app.folder_import import ImportCancelled
+            source = case / 'card'
+            staging = storage_paths(WS)['backup_root'] / '.incoming' / 'J'
+            original_copy = folder_import.copy_and_verify
+
+            def cancel_after_partial_copy(source, destination, entries, **kwargs):
+                check = kwargs['cancellation_callback']
+                first = destination / entries[0]['relative_path']
+
+                def stop_copy():
+                    if first.is_file() and 0 < first.stat().st_size < entries[0]['size_bytes']:
+                        (control / 'partial.json').write_text(json.dumps({
+                            'files': sorted(item['relative_path'] for item in entries),
+                            'bytes': first.stat().st_size,
+                            'size': entries[0]['size_bytes'],
+                        }))
+                        main._request_import_cancel('J')
+                    check()
+
+                kwargs['cancellation_callback'] = stop_copy
+                try:
+                    return original_copy(source, destination, entries, **kwargs)
+                except ImportCancelled:
+                    if boundary == 'cancel.fat_missing':
+                        if os.path.ismount(source):
+                            subprocess.run(['sudo', 'umount', str(source)], check=True)
+                        else:
+                            source.rename(source.with_name('offline-card'))
+                    if boundary == 'cancel.foreign_staging':
+                        (staging / 'foreign.JPG').write_bytes(b'foreign')
+                    raise
+
+            folder_import.copy_and_verify = cancel_after_partial_copy
+            if boundary == 'cancel.after_cleanup_unlink':
+                remove = import_cancellation._remove_proven_copies
+                def interrupt_cleanup(stage, intent, check_roots, *args):
+                    count = 0
+                    def check():
+                        nonlocal count
+                        check_roots()
+                        count += 1
+                        if count == 2:
+                            stop(boundary)
+                    return remove(stage, intent, check, *args)
+                import_cancellation._remove_proven_copies = interrupt_cleanup
+            operate(data['kind'])
+            result = get_job(DB, 'J')
         elif action=='cancel_during_source_manifest':
             if boundary=='cancel.terminal_record':
                 hook(main,'_clear_import_cancel',boundary,when='before')
             elif boundary=='cancel.legacy_retain':
                 from app import import_cancellation
-                def retain_as_old_release(database, job_id, *_):
+                def retain_as_old_release(database, job_id, *_, **_options):
                     import_cancellation.mark_cancelled(database, job_id)
                 import_cancellation.discard = retain_as_old_release
             from app import folder_import
