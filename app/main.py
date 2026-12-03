@@ -14703,13 +14703,14 @@ async def adoption_access_middleware(request: Request, call_next):
     }
     later_entry = request.query_params.get("mode") == "library" and (start or source_entry)
     eligibility = (method, path) == ("GET", "/api/legacy-adoption/eligibility")
-    exclusive = start or decision or (method, path) in {
-        ("POST", "/api/libraries"), ("POST", "/api/setup/preferences/continue"),
-    }
+    create_library = (method, path) == ("POST", "/api/libraries")
+    exclusive = start or decision or create_library or (method, path) == ("POST", "/api/setup/preferences/continue")
     try:
         # Deferred startup briefly takes this lock while checking whether
-        # setup is still active. Let the user's explicit decision wait for it.
-        access = adoption_access(REGISTRY_DATABASE_FILE, exclusive=exclusive, wait_seconds=2 if decision else 0)
+        # setup is still active. Let explicit setup and library creation wait
+        # briefly for that reader before attempting their exclusive checks.
+        access = adoption_access(REGISTRY_DATABASE_FILE, exclusive=exclusive,
+                                 wait_seconds=2 if decision or create_library else 0)
         async with contextmanager_in_threadpool(access) as active:
             setup = pending_initial_setup(REGISTRY_DATABASE_FILE)
             request.state.initial_setup = setup

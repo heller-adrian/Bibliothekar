@@ -209,6 +209,53 @@ def test_initial_setup_decision_waits_for_transient_adoption_reader(fresh_main, 
     assert pending_initial_setup(registry) is None
 
 
+def test_second_library_creation_waits_for_transient_adoption_reader(fresh_main, monkeypatch):
+    import fcntl
+    from threading import Event, Thread
+
+    from app.legacy_adoption_mode import adoption_access
+    from app.library_registry import list_libraries
+
+    client = _onboard(fresh_main)
+    _json(client, "POST", "/api/setup/adoption", json={"decision": "skipped"})
+    startup = main.ADOPTION_STARTUP_THREAD
+    if startup is not None:
+        startup.join(timeout=10)
+        assert not startup.is_alive()
+    registry = fresh_main[2]
+    archive = fresh_main[3].with_name("second-archive")
+    archive.mkdir()
+    lock_inode = registry.with_name(registry.name + ".adoption.lock").stat().st_ino
+    contended, retry = Event(), Event()
+    responses = []
+    original_flock = fcntl.flock
+
+    def observe_flock(fd, operation):
+        try:
+            return original_flock(fd, operation)
+        except BlockingIOError:
+            if operation == fcntl.LOCK_EX | fcntl.LOCK_NB and os.fstat(fd).st_ino == lock_inode:
+                contended.set()
+                assert retry.wait(5)
+            raise
+
+    monkeypatch.setattr(fcntl, "flock", observe_flock)
+    request = Thread(target=lambda: responses.append(client.post("/api/libraries", json={
+        "display_name": "Second Library", "archive_root": str(archive),
+    })))
+    try:
+        with adoption_access(registry):
+            request.start()
+            assert contended.wait(5)
+            assert [row["library_id"] for row in list_libraries(registry)] == ["main"]
+    finally:
+        retry.set()
+        request.join(timeout=7)
+    assert not request.is_alive()
+    assert [response.status_code for response in responses] == [201]
+    assert len(list_libraries(registry)) == 2
+
+
 def test_existing_catalogue_blocks_adoption_and_is_preserved(fresh_main):
     from tests.backend.test_legacy_adoption_plan import _existing
 
