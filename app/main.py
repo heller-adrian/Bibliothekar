@@ -12283,7 +12283,7 @@ def index() -> str:
     </div>
 
     <section>
-      <p class="notice" id="import-cancellation-result" role="status" hidden></p>
+      <p class="notice" id="import-action-notice" role="status" hidden></p>
       <div class="bk-import-head">
         <h2 class="bk-title-help bk-import-history-title" role="button" tabindex="0" aria-expanded="false" aria-label="Hilfe zum Verlauf" data-bk-title-help data-help="Jeder Eintrag zeigt einen Importvorgang. Fortschritt und Status aktualisieren sich automatisch; technische Details bleiben ausklappbar.">Import- und Prüfverlauf</h2>
         <button class="bk-help" type="button" aria-label="Hilfe zum Verlauf" data-help="Jeder Eintrag zeigt einen Importvorgang. Fortschritt und Status aktualisieren sich automatisch; technische Details bleiben ausklappbar.">?</button>
@@ -12383,6 +12383,8 @@ def index() -> str:
       completed: "Abgeschlossen"
     };
     const cancelEscalationPrompted = new Set();
+    let pendingImportCancellation = null;
+    let importActionNoticeTimer;
     const stateLabels = {
       queued: "Wartet",
       copying: "Kopiert",
@@ -13554,8 +13556,7 @@ def index() -> str:
             if (!response.ok) {
               throw new Error(data.detail || "Import konnte nicht abgebrochen werden.");
             }
-            noticeElement.classList.remove("error-text");
-            noticeElement.textContent = importUiText(data.message || "Abbruch wurde angefordert.");
+            showImportCancellationRequest(jobId, data);
             await loadJobs();
           } catch (error) {
             showError(error);
@@ -13693,6 +13694,36 @@ def index() -> str:
       renderHiddenHistory();
     }
 
+    function showImportActionNotice(message = "", temporary = true) {
+      const notice = document.getElementById("import-action-notice");
+      clearTimeout(importActionNoticeTimer);
+      notice.hidden = !message;
+      notice.textContent = message;
+      if (message && temporary) importActionNoticeTimer = setTimeout(showImportActionNotice, 10000);
+    }
+
+    function showImportCancellationRequest(jobId, data) {
+      pendingImportCancellation = data.accepted && !data.cancelled ? jobId : null;
+      showImportActionNotice(
+        importUiText(data.message || "Abbruch wurde angefordert."),
+        pendingImportCancellation === null
+      );
+    }
+
+    function updateImportCancellationNotice(cleaned, jobs) {
+      if (pendingImportCancellation === null) return;
+      if (cleaned && String(cleaned.id) === pendingImportCancellation) {
+        pendingImportCancellation = null;
+        showImportActionNotice(
+          bk0511ImportLabel("Abgebrochen und bereinigt", "Cancelled and cleaned up")
+          + (cleaned.source_volume_label ? " · " + cleaned.source_volume_label : "")
+        );
+      } else if (jobs.some(job => String(job.id) === pendingImportCancellation && !activeStates.has(job.state))) {
+        pendingImportCancellation = null;
+        showImportActionNotice();
+      }
+    }
+
     async function requestForcedImportCancel(jobId) {
       const response = await fetch(
         `/api/jobs/${encodeURIComponent(jobId)}/cancel?force=true`,
@@ -13700,8 +13731,7 @@ def index() -> str:
       );
       const data = await response.json();
       if(!response.ok) throw new Error(data.detail || "Eskalierter Abbruch fehlgeschlagen.");
-      noticeElement.classList.remove("error-text");
-      noticeElement.textContent = data.message || "Erzwungener Abbruch angefordert.";
+      showImportCancellationRequest(jobId, data);
       await loadJobs();
     }
 
@@ -13730,13 +13760,7 @@ def index() -> str:
       jobHistoryJobs = data.jobs || [];
       jobHistoryTotal = Number(data.total || 0);
       hiddenHistoryTotal = hiddenCount;
-      const cancellationResult = document.getElementById("import-cancellation-result");
-      const cleaned = data.recentCleaned;
-      cancellationResult.hidden = !cleaned;
-      cancellationResult.textContent = cleaned
-        ? bk0511ImportLabel("Abgebrochen und bereinigt", "Cancelled and cleaned up")
-          + (cleaned.source_volume_label ? " · " + cleaned.source_volume_label : "")
-        : "";
+      updateImportCancellationNotice(data.recentCleaned, jobHistoryJobs);
       for(const job of jobHistoryJobs) {
         const id = String(job.id);
         const old = previous.get(id);
@@ -13931,9 +13955,10 @@ def index() -> str:
       bytes[8] = (bytes[8] & 63) | 128;
       return Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
     }
-    async function followSdRecheck(taskId, device) {
+    async function followSdRecheck(taskId, device, initiatedHere = false) {
       if (sdRecheckTasks.get(device) === taskId) return;
       sdRecheckTasks.set(device, taskId);
+      let progressMessage;
       const poll = async () => {
         try {
           const response = await fetch("/api/sd-rechecks/" + encodeURIComponent(taskId));
@@ -13946,17 +13971,29 @@ def index() -> str:
           const task = await response.json();
           const active = !["completed","failed","interrupted"].includes(task.state);
           const percent = task.progress_total ? Math.round(100 * task.progress_current / task.progress_total) : 0;
-          noticeElement.classList.toggle("error-text", task.stage !== "cancelled" && (task.state === "failed" || task.state === "interrupted"));
           const pendingMessage = sourceHelperEnabled ? "SD-Sicherung wird geprüft." : "Quellprüfung läuft.";
-          noticeElement.textContent = importUiText(task.error_message || task.progress_message || pendingMessage)
-            + (active ? " · " + percent + "%" : "");
-          if (active) { setTimeout(poll, 2000); return; }
+          const message = importUiText(task.error_message || task.progress_message || pendingMessage);
+          if (active) {
+            noticeElement.classList.remove("error-text");
+            progressMessage = message + " · " + percent + "%";
+            noticeElement.textContent = progressMessage;
+            setTimeout(poll, 2000);
+            return;
+          }
+          if (task.state !== "completed" && task.stage !== "cancelled") {
+            noticeElement.classList.add("error-text");
+            noticeElement.textContent = message;
+          } else {
+            if (noticeElement.textContent === progressMessage) noticeElement.textContent = "";
+            if (initiatedHere) showImportActionNotice(message);
+          }
           sdRecheckTasks.delete(device);
           if (localStorage.getItem(sdRecheckKey(device)) === taskId) localStorage.removeItem(sdRecheckKey(device));
           await loadJobs();
           await loadSourceDevices();
         } catch (error) {
-          noticeElement.textContent = bk0511ImportLabel("Prüfstatus vorübergehend nicht erreichbar; Serverauftrag bleibt bestehen.", "Check status temporarily unavailable; the server task is retained.");
+          progressMessage = bk0511ImportLabel("Prüfstatus vorübergehend nicht erreichbar; Serverauftrag bleibt bestehen.", "Check status temporarily unavailable; the server task is retained.");
+          noticeElement.textContent = progressMessage;
           setTimeout(poll, 4000);
         }
       };
@@ -13979,6 +14016,7 @@ def index() -> str:
         return;
       }
 
+      if (pendingImportCancellation === null) showImportActionNotice();
       folderImportButton.disabled = true;
       if (sourceHelperEnabled) {
         sdImportButton.disabled = true;
@@ -14022,7 +14060,7 @@ def index() -> str:
         if (data.status === "sd_check") {
           localStorage.setItem(key, data.task_id);
           window.dispatchEvent(new Event("bk-activity-refresh"));
-          followSdRecheck(data.task_id, sourceKey);
+          followSdRecheck(data.task_id, sourceKey, true);
           return;
         }
         if (data.status === "import_running") localStorage.removeItem(key);
@@ -14036,7 +14074,8 @@ def index() -> str:
           if (await confirmSdIntegrity()) await startFolderImportSelection(rootKey, relativePath, displayName, sourceMode, true);
           return;
         }
-        noticeElement.textContent = "Ordnerimport wurde angenommen.";
+        noticeElement.textContent = "";
+        showImportActionNotice(importUiText("Ordnerimport wurde angenommen."));
         await loadJobs();
       } catch (error) {
         noticeElement.textContent = error.message;

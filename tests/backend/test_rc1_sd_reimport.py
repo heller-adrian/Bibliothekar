@@ -360,3 +360,75 @@ def test_frontend_recheck_contract_and_javascript_syntax():
     for script in re.findall(r'<script(?:\s[^>]*)?>(.*?)</script>',html,re.S):
         result=subprocess.run(['node','--check'],input=script,text=True,capture_output=True)
         assert result.returncode==0,result.stderr
+
+
+def test_import_action_notices_are_local_to_the_page():
+    import subprocess
+
+    html = main.index()
+    assert 'id="import-action-notice" role="status" hidden' in html
+    cancellation = html.split("    function showImportActionNotice", 1)[1].split(
+        "    async function requestForcedImportCancel", 1
+    )[0]
+    recheck = html.split("    async function followSdRecheck", 1)[1].split(
+        "    function resumeSdRechecks", 1
+    )[0]
+    harness = """
+        const assert = require("node:assert/strict");
+        const action = {hidden:true, textContent:""};
+        const document = {getElementById: () => action};
+        const errorClasses = new Set();
+        const noticeElement = {textContent:"Last updated", classList:errorClasses};
+        const activeStates = new Set(["copying"]);
+        const bk0511ImportLabel = (_de, en) => en;
+        const importUiText = message => message;
+        const sdRecheckTasks = new Map();
+        const sdRecheckKey = device => device;
+        const sourceHelperEnabled = true;
+        const localStorage = {getItem: () => "check", removeItem: () => {}};
+        const loadJobs = async () => {};
+        const loadSourceDevices = async () => {};
+        let task = {state:"completed", progress_message:"Folder import accepted"};
+        const fetch = async () => ({ok:true, json:async () => task});
+        let pendingImportCancellation = null;
+        let importActionNoticeTimer;
+        let expire;
+        const setTimeout = callback => { expire = callback; };
+        const clearTimeout = () => { expire = undefined; };
+    """
+    checks = """
+        (async () => {
+            const old = {id:"old", source_volume_label:"SD"};
+            const cleaned = {id:"current", source_volume_label:"SD"};
+            updateImportCancellationNotice(old, []);
+            assert.equal(action.hidden, true);
+            showImportCancellationRequest("current", {accepted:true, message:"Cancelling"});
+            updateImportCancellationNotice(old, [{id:"current", state:"copying"}]);
+            assert.equal(action.textContent, "Cancelling");
+            updateImportCancellationNotice(cleaned, []);
+            assert.equal(action.textContent, "Cancelled and cleaned up · SD");
+            expire();
+            updateImportCancellationNotice(cleaned, []);
+            assert.equal(action.hidden, true);
+            showImportCancellationRequest("retained", {accepted:true, message:"Cancelling"});
+            updateImportCancellationNotice(cleaned, [{id:"retained", state:"failed"}]);
+            assert.equal(action.hidden, true);
+
+            await followSdRecheck("check", "device");
+            assert.equal(action.hidden, true);
+            assert.equal(noticeElement.textContent, "Last updated");
+            await followSdRecheck("check", "device", true);
+            assert.equal(action.textContent, "Folder import accepted");
+            expire();
+            task = {state:"failed", error_message:"Verification failed"};
+            await followSdRecheck("check", "device");
+            assert.equal(noticeElement.textContent, "Verification failed");
+            assert.ok(errorClasses.has("error-text"));
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+    """
+    result = subprocess.run(
+        ["node"], input=harness + "\nfunction showImportActionNotice" + cancellation
+        + "\nasync function followSdRecheck" + recheck + checks,
+        text=True, capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
