@@ -8,7 +8,7 @@ from starlette.requests import Request
 
 from app import __version__ as PACKAGE_VERSION
 from app import main
-from app.ui_shell import apply_shell
+from app.ui_shell import _shell_markup, apply_shell
 
 
 def _request(user_agent: str) -> Request:
@@ -36,7 +36,7 @@ def test_0403_version_contract():
     assert main.APP_VERSION == PACKAGE_VERSION
     assert main.DEPLOYMENT_VERSION == PACKAGE_VERSION
     assert f'ghcr.io/heller-adrian/bibliothekar:{EXPECTED_STABLE_VERSION}' in Path("compose.example.yaml").read_text(encoding="utf-8")
-    assert f'Version <span data-bk-version>{EXPECTED_RELEASE_VERSION}</span>' in Path("app/ui_shell.py").read_text(encoding="utf-8")
+    assert f'Version <span data-bk-version>{EXPECTED_RELEASE_VERSION}</span>' in _shell_markup("archive", None)
 
 
 def test_0403_shell_links_manifest_without_changing_browser_layout():

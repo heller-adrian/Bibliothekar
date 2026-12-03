@@ -5,6 +5,7 @@ from pathlib import Path
 
 from app import __version__ as PACKAGE_VERSION
 from app import main, source_helper
+from app.ui_shell import _shell_markup
 
 
 def test_0402_version_contract():
@@ -14,7 +15,7 @@ def test_0402_version_contract():
     assert source_helper.app.version == PACKAGE_VERSION
     assert source_helper.healthz()["version"] == PACKAGE_VERSION
     assert f'{EXPECTED_STABLE_VERSION}' in Path("compose.example.yaml").read_text(encoding="utf-8")
-    assert f'Version <span data-bk-version>{EXPECTED_RELEASE_VERSION}</span>' in Path("app/ui_shell.py").read_text(encoding="utf-8")
+    assert f'Version <span data-bk-version>{EXPECTED_RELEASE_VERSION}</span>' in _shell_markup("workspace", "captures")
 
 
 def test_0402_mobile_no_event_range_has_one_heading_and_two_full_rows():
