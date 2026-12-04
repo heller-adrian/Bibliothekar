@@ -146,6 +146,7 @@ from app.metadata_correction import (
     scan_metadata_area,
 )
 from app.event_naming import (
+    event_folder_year,
     EventNamingError,
     legacy_naming_for_existing_event,
     naming_from_library_settings,
@@ -3216,6 +3217,8 @@ def _event_payload_with_folder_layout(
     event_id: str | None = None,
 ) -> dict[str, Any]:
     result = dict(payload)
+    for key in ("project_anchor_date", "stored_project_name", "stored_project_folder"):
+        result.pop(key, None)
     naming: dict[str, Any]
     with database_connection(current_database_file()) as connection:
         result["default_folder_layout"] = get_global_event_folder_layout(connection)
@@ -3226,7 +3229,7 @@ def _event_payload_with_folder_layout(
                 now=datetime.now(timezone.utc).isoformat(),
             )
             event_row = connection.execute(
-                """SELECT folder_naming_json,folder_name,event_kind,name,start_datetime
+                """SELECT folder_naming_json,folder_name,event_kind,name,start_datetime,project_anchor_date
                    FROM events WHERE id=?""",
                 (event_id,),
             ).fetchone()
@@ -3271,7 +3274,16 @@ def _event_payload_with_folder_layout(
                 naming = naming_from_library_settings(
                     current_library_context().settings
                 )
-            if event_row is not None and str(event_row["event_kind"] or "") == "no_event":
+            result.pop("project", None)
+            if event_row is not None and event_row["project_anchor_date"]:
+                result.update(
+                    project=True,
+                    project_anchor_date=event_row["project_anchor_date"],
+                    stored_project_name=event_row["name"],
+                    stored_project_folder=event_row["folder_name"],
+                    event_kind="no_event",
+                )
+            elif event_row is not None and str(event_row["event_kind"] or "") == "no_event":
                 from app.event_naming import protect_existing_no_event_folder
                 naming = protect_existing_no_event_folder(
                     folder_name=event_row["folder_name"],
@@ -3292,7 +3304,10 @@ def _event_payload_with_folder_layout(
         "input_path": str(state["input_path"]),
         "layout": state["layout"],
     })
-    result.setdefault("folder_naming", naming)
+    if result.get("project"):
+        result["folder_naming"] = naming
+    else:
+        result.setdefault("folder_naming", naming)
     selected_layout = result.get("folder_layout")
     enabled = selected_layout.get("structure_enabled", state["structure_enabled"]) if isinstance(selected_layout, dict) else state["structure_enabled"]
     result.setdefault("create_subfolders", bool(enabled))
@@ -3324,7 +3339,7 @@ def _naming_snapshot_from_event_context(context: dict[str, Any]) -> dict[str, An
             folder_name=event.get("folder_name"),
             event_name=event.get("name"),
         )
-    if str(event.get("event_kind") or "") == "no_event":
+    if str(event.get("event_kind") or "") == "no_event" and not event.get("project_anchor_date"):
         from app.event_naming import protect_existing_no_event_folder
         naming = protect_existing_no_event_folder(
             folder_name=event.get("folder_name"),
@@ -8166,7 +8181,7 @@ def api_event_structure(job_id: str, event_id: str):
                         actual_dirs.add("/".join(parts[:depth]))
                 physical_state = {
                     "available": True,
-                    "event_prefix": str((measured.get("root_rename") or {}).get("new_path") or str(event_row["start_datetime"])[:4] + "/" + str(event_row["folder_name"])),
+                    "event_prefix": str((measured.get("root_rename") or {}).get("new_path") or event_folder_year(event_row) + "/" + str(event_row["folder_name"])),
                     "directories": sorted(actual_dirs),
                     "directory_added": measured.get("directory_added") or [],
                     "directory_removed": measured.get("directory_removed") or [],
@@ -8188,7 +8203,7 @@ def api_event_structure(job_id: str, event_id: str):
         if cr["child_folder"]:
             children = [{"folder_name": cr["child_folder"]}]
         lines = render_structure(
-            str(cr["start_date"])[:4],
+            event_folder_year({"start_date": cr["start_date"], "project_anchor_date": event.get("project_anchor_date")}),
             cr["parent_folder"],
             json.loads(cr["selected_day_keys"] or "[]"),
             children,
@@ -8206,7 +8221,7 @@ def api_event_structure(job_id: str, event_id: str):
             for child in context.get("child_events", [])
         ]
         lines = render_structure(
-            str(event["start_datetime"])[:4],
+            event_folder_year(event),
             event["folder_name"],
             assignment_days.get(str(event_id), []),
             structure_children,
@@ -8449,6 +8464,7 @@ def _applied_edit_is_metadata_only(context: dict[str, Any], payload: dict[str, A
         return (
             requested_simple == current_segments
             and str(payload.get("event_kind") or "no_event") == "no_event"
+            and (not event.get("project_anchor_date") or str(payload.get("event_name") or "").strip() == event["name"])
             and bool(payload.get("preserve_day_folders")) == bool(event.get("preserve_day_folders"))
         )
 
@@ -14332,6 +14348,8 @@ def api_propose_event_change(
         body = _event_payload_with_folder_layout(body, event_id=event_id)
         preview = body.get("preview")
         if isinstance(preview, dict):
+            if body.get("project_anchor_date"):
+                raise HTTPException(422, "Projektänderungen benötigen den Ereigniseditor.")
             preview = _event_payload_with_folder_layout(preview, event_id=event_id)
         from app.database import get_event_edit_context
         # Archivänderungen werden unmittelbar vor der Planung noch einmal aus
@@ -14376,6 +14394,10 @@ def api_propose_event_change(
                 start_time = str(child.get("start_datetime") or "")[11:16] or "00:00"
                 end_time = str(child.get("end_datetime") or "")[11:16] or "23:59"
             preview = {
+                **({
+                    "project_anchor_date": ev["project_anchor_date"],
+                    "no_event_segments": ctx["time_segments"],
+                } if ev.get("project_anchor_date") else {}),
                 "event_kind": str(ev.get("event_kind") or "event"),
                 "event_name": str(ev.get("name") or ""),
                 "parent_folder": str(ev.get("folder_name") or ev.get("name") or ""),
@@ -14411,7 +14433,8 @@ def api_propose_event_change(
         try:
             result = propose_event_change(
                 current_database_file(), job_id, event_id, preview,
-                event_name=body.get("event_name") or preview.get("event_name"),
+                event_name=(preview.get("event_name") if body.get("project_anchor_date")
+                            else body.get("event_name") or preview.get("event_name")),
                 notes=body.get("notes", ""),
                 archive_root=current_archive_root(),
                 workspace_path=current_workspace_root(),
@@ -14421,10 +14444,14 @@ def api_propose_event_change(
             _release_new_global_reservations(archive_reservation)
             raise
         return JSONResponse(content=result, status_code=201)
+    except HTTPException:
+        raise
     except LibraryRegistryError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except EventChangeRequestError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except EventPreviewError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         from app.event_structure_changes import EventStructureChangeError
         if isinstance(exc, EventStructureChangeError):

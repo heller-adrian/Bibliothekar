@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.event_access import event_family_rows, event_file_rows, event_source_jobs
 from app.event_layout import ensure_event_layout_snapshot
@@ -226,7 +227,7 @@ def build_event_document_from_db(
     preserve_day_folders = bool(event["preserve_day_folders"])
 
     structure_lines = [
-        str(_iso_date(event["start_datetime"]))[:4],
+        event_folder_year(event),
         f"└── {event['folder_name']}",
     ]
     for child in children:
@@ -251,7 +252,7 @@ def build_event_document_from_db(
 
     from app.structure_view import render_structure
     structure_lines = render_structure(
-        str(event["start_datetime"])[:4],
+        event_folder_year(event),
         event["folder_name"],
         day_keys,
         structure_children,
@@ -268,6 +269,7 @@ def build_event_document_from_db(
             "id": str(event["id"]),
             "name": str(event["name"]),
             "event_kind": str(event["event_kind"] or "event"),
+            **({"project_anchor_date": event["project_anchor_date"]} if event["project_anchor_date"] else {}),
             "start_date": _iso_date(event["start_datetime"]),
             "end_date": _iso_date(event["end_datetime"]),
             "start_datetime": str(event['start_datetime']),
@@ -340,7 +342,7 @@ def write_event_document(
     """Ein Ereignisdokument atomar in seinen Ordner schreiben."""
 
     event = dict(document.get("event") or {})
-    year = str(event.get("start_date") or "")[:4]
+    year = event_folder_year(event)
     folder_name = str(event.get("folder_name") or "")
 
     if not year or not folder_name:
@@ -441,7 +443,7 @@ def event_document_matches_db(
     for key in ("id", "name", "event_kind", "start_date", "end_date",
                  "uses_time_range", "preserve_day_folders", "folder_name",
                  "revision", "status", "start_datetime", "end_datetime",
-                 "time_model_version", "occupied_intervals"):
+                 "time_model_version", "occupied_intervals", "project_anchor_date"):
         if str(doc_event.get(key)) != str(fresh_event.get(key)):
             drift.append(str(key))
 

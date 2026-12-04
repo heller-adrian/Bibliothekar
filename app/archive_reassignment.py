@@ -44,6 +44,7 @@ def list_archive_reassignments(database_path:Path,cr_id:str)->dict[str,Any]:
                         FROM events
                         WHERE parent_event_id IS NULL
                           AND event_kind='no_event'
+                          AND project_anchor_date IS NULL
                           AND status IN ('planned','applied','archived')
                           AND substr(start_datetime,1,7) IN ({ph_months})
                         ORDER BY month""",
@@ -54,7 +55,7 @@ def list_archive_reassignments(database_path:Path,cr_id:str)->dict[str,Any]:
         params:list[Any]=[str(cr['job_id'])]
         if months:
             ph=','.join('?' for _ in months)
-            clauses.append(f"(event_kind='no_event' AND substr(start_datetime,1,7) IN ({ph}))")
+            clauses.append(f"(event_kind='no_event' AND project_anchor_date IS NULL AND substr(start_datetime,1,7) IN ({ph}))")
             params.extend(months)
         targets=[]
         for r in c.execute(f"""SELECT id,job_id,name,folder_name,status,start_datetime,end_datetime,event_kind,preserve_day_folders
@@ -101,6 +102,7 @@ def _target_for_new_no_event(c,job_id:str,fids:list[int],range_start:str,range_e
         """SELECT id FROM events
            WHERE parent_event_id IS NULL
              AND event_kind='no_event'
+             AND project_anchor_date IS NULL
              AND status IN ('planned','applied','archived')
              AND substr(start_datetime,1,7)=?
            LIMIT 1""",

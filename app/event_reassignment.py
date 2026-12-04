@@ -266,7 +266,7 @@ def list_event_reassignments(database_path: Path, job_id: str, event_id: str) ->
                 WHERE parent_event_id IS NULL
                   AND (id <> ? OR (? = 'no_event' AND id = ?))
                   AND status IN ('planned','applied','archived')
-                  AND (event_kind != 'no_event' OR substr(start_datetime,1,7) IN ({placeholders}))
+                  AND (event_kind != 'no_event' OR (project_anchor_date IS NULL AND substr(start_datetime,1,7) IN ({placeholders})))
                 ORDER BY CASE WHEN job_id=? THEN 0 ELSE 1 END,
                          CASE status WHEN 'planned' THEN 1 WHEN 'applied' THEN 2 ELSE 3 END,
                          updated_at DESC, id DESC
@@ -470,6 +470,7 @@ def _create_new_no_event(
         existing = connection.execute(
             """SELECT id,job_id,status,folder_name FROM events
                WHERE parent_event_id IS NULL AND event_kind='no_event'
+                 AND project_anchor_date IS NULL
                  AND status IN ('planned','applied','archived')
                  AND substr(start_datetime,1,7)=?
                ORDER BY updated_at DESC,id DESC LIMIT 1""",
@@ -735,7 +736,7 @@ def assign_event_reassignments(
                 target = _root_event(connection, target_event_id)
                 if target is None or str(target["status"]) not in {"planned", "applied", "archived"}:
                     raise EventReassignmentError("Die „Ohne Ereignis“-Sammlung ist nicht mehr verfügbar.")
-                if str(target["event_kind"]) != "no_event":
+                if str(target["event_kind"]) != "no_event" or target["project_anchor_date"]:
                     raise EventReassignmentError("Als bestehendes Ziel ist nur „Ohne Ereignis“ zulässig.")
 
                 captures = _selected_capture_rows(connection, job_id, selected)

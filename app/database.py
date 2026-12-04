@@ -2749,7 +2749,7 @@ def create_planned_event(
         from app.event_timeline import normalize_no_event_segments
         no_event_segments = normalize_no_event_segments(preview.get("no_event_segments") or [])
         months = {segment["day_key"][:7] for segment in no_event_segments}
-        if len(months) != 1:
+        if not preview.get("project_anchor_date") and len(months) != 1:
             raise ValueError(
                 "Eine „Ohne Ereignis“-Sammlung bleibt ein Monatsordner. "
                 "Bitte Tage aus verschiedenen Monaten getrennt anlegen."
@@ -2835,14 +2835,18 @@ def create_planned_event(
                 "Sicherung wurde nicht gefunden."
             )
 
+        from app.event_naming import assert_project_folder_available
+        assert_project_folder_available(connection, preview)
+
         # 0.19.0: Pro Kalendermonat existiert genau eine sichtbare
         # „Ohne Ereignis“-Sammlung. Neue Segmente müssen die bestehende
         # Sammlung fortführen statt einen zweiten Monatsordner anzulegen.
-        if event_kind == "no_event":
+        if event_kind == "no_event" and not preview.get("project_anchor_date"):
             month_key = no_event_segments[0]["day_key"][:7]
             existing_no_event = connection.execute(
                 """SELECT id,status,folder_name FROM events
                    WHERE parent_event_id IS NULL AND event_kind='no_event'
+                     AND project_anchor_date IS NULL
                      AND status IN ('planned','applied','archived')
                      AND substr(start_datetime,1,7)=?
                    ORDER BY CASE status WHEN 'planned' THEN 0 WHEN 'applied' THEN 1 ELSE 2 END,
@@ -3124,13 +3128,14 @@ def create_planned_event(
                 ),
             )
             connection.execute(
-                "UPDATE events SET folder_naming_json=? WHERE id=?",
+                "UPDATE events SET folder_naming_json=?,project_anchor_date=? WHERE id=?",
                 (
                     json.dumps(
                         preview.get("folder_naming") or {},
                         ensure_ascii=False,
                         sort_keys=True,
                     ),
+                    preview.get("project_anchor_date"),
                     parent_event_id,
                 ),
             )
@@ -4027,6 +4032,14 @@ def update_event_definition(
             or is_applied
         )
         old_snapshot = dict(event)
+        if event["project_anchor_date"]:
+            if preview is None:
+                if clean_name != event["name"]:
+                    raise ValueError("Projektordner werden über die Strukturänderung umbenannt.")
+            elif preview.get("project_anchor_date") != event["project_anchor_date"]:
+                raise ValueError("Das Ankerdatum eines Projektordners bleibt fest.")
+            else:
+                clean_name = str(preview["event_name"])
         from app.event_layout import ensure_event_layout_snapshot
         old_layout_state = ensure_event_layout_snapshot(
             connection,
@@ -4363,6 +4376,8 @@ def update_event_definition(
                 affected_event_ids=affected_ids, original_state=original_mutation_state or {}, status="pending_apply",
             )
 
+        from app.event_naming import assert_project_folder_available
+        assert_project_folder_available(connection, preview, exclude_event_id=event_id)
         connection.execute(
             """UPDATE events SET name = ?, start_datetime = ?, end_datetime = ?, folder_name = ?,
                event_kind = ?, preserve_day_folders = ?, notes = ?, revision = revision + 1,
@@ -4650,6 +4665,8 @@ def assign_free_families_to_existing_no_event(
         if target is None or str(target["event_kind"]) != "no_event":
             connection.rollback()
             raise ValueError("Die gewählte „Ohne Ereignis“-Sammlung wurde nicht gefunden.")
+        if target["project_anchor_date"]:
+            raise ValueError("Projektordner werden über die Ereignisbearbeitung erweitert.")
         if str(target["status"]) not in {"planned","applied","archived"}:
             connection.rollback()
             raise ValueError("Die gewählte „Ohne Ereignis“-Sammlung ist nicht mehr aktiv.")
@@ -4900,6 +4917,7 @@ def list_no_event_month_targets(database_path: Path, month_keys: list[str], pref
                        substr(start_datetime,1,7) AS month_key
                 FROM events
                 WHERE parent_event_id IS NULL AND event_kind='no_event'
+                  AND project_anchor_date IS NULL
                   AND COALESCE(linkage_kind,'')=''
                   AND status IN ('planned','applied','archived')
                   {month_filter}

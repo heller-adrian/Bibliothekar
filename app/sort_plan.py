@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.event_naming import event_folder_year
 from app.managed_directory_names import directory_name as managed_directory_name
 
 from collections import Counter, defaultdict
@@ -537,14 +538,14 @@ def _reapply_physical_event_prefix(
                     )
 
         current = connection.execute(
-            """SELECT start_datetime,folder_name
+            """SELECT start_datetime,folder_name,project_anchor_date
                FROM events
                WHERE id=? AND job_id=? AND parent_event_id IS NULL""",
             (event_id, job_id),
         ).fetchone()
         if current is None:
             return None
-        year = str(current["start_datetime"] or "")[:4]
+        year = event_folder_year(current)
         folder = str(current["folder_name"] or "").strip()
         if len(year) == 4 and year.isdigit() and folder:
             return _safe_relative_path(
@@ -1154,7 +1155,7 @@ def build_event_sort_plan(
             return legacy_source_root, legacy_candidate, "job_root"
         return target_root, work_candidate, "shared_workspace"
 
-    year = str(event.get("start_datetime") or "")[:4]
+    year = event_folder_year(event)
 
     if len(year) != 4 or not year.isdigit():
         raise SortPlanError(
@@ -2836,6 +2837,7 @@ def build_event_sort_plan(
             "collision_redirected": collision_redirected,
             "status": str(event["status"]),
             "event_kind": str(event.get("event_kind") or "event"),
+            **({"project_anchor_date": event["project_anchor_date"]} if event.get("project_anchor_date") else {}),
             "preserve_day_folders": preserve_day_folders,
             "start_datetime": str(event["start_datetime"]),
             "end_datetime": str(event["end_datetime"]),

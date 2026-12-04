@@ -3294,7 +3294,10 @@ EVENTS_HTML = r"""<!doctype html>
       return m ? `${m[2]}.${m[1]}` : "";
     }
 
-    function noEventDayControl(monthKey, day, structural) {
+    function noEventDayControl(monthKey, day, structural, project = false) {
+      if (project) {
+        return `<label class="edit-field no-event-day-field"><span>Tag</span><input data-segment-day type="date" value="${escapeHtml(day)}" ${structural?"":"disabled"}></label>`;
+      }
       const fixedMonth=/^\d{4}-\d{2}$/.test(String(monthKey||""))
         ? String(monthKey)
         : String(day||"").slice(0,7);
@@ -3518,6 +3521,7 @@ EVENTS_HTML = r"""<!doctype html>
       const structural = Boolean(context.structural_editable);
       const archivedChange = Boolean(context.archived_change_request);
       const noEvent = event.event_kind === "no_event";
+      const project = Boolean(event.project_anchor_date);
       eventEditTitle.textContent = noEvent ? `${event.name} bearbeiten` : `Ereignis bearbeiten · ${event.name}`;
       eventEditSubtitle.textContent = archivedChange
         ? "Archivierter Bestand: Die App plant die Änderung vollständig, die Kamerabibliothek bleibt read-only."
@@ -3539,7 +3543,7 @@ EVENTS_HTML = r"""<!doctype html>
           <summary style="cursor:pointer;display:flex;align-items:center;gap:6px"><strong>${escapeHtml(day)}</strong> <span class="muted">· ${escapeHtml(start)}–${escapeHtml(end)}</span></summary>
           <div class="no-event-segment-fields">
             <div class="no-event-mobile-range-title">Von–Bis</div>
-            ${noEventDayControl(fixedNoEventMonth, day, structural)}
+            ${noEventDayControl(fixedNoEventMonth, day, structural, project)}
             <label class="edit-field no-event-start-field"><span class="no-event-desktop-caption">Von</span><input type="time" data-segment-start value="${escapeHtml(start)}" aria-label="Von" ${structural ? "" : "disabled"}></label>
             ${noEventDateMirror(day)}
             <label class="edit-field no-event-end-field"><span class="no-event-desktop-caption">Bis</span><input type="time" data-segment-end value="${escapeHtml(end)}" aria-label="Bis" ${structural ? "" : "disabled"}></label>
@@ -3663,7 +3667,7 @@ EVENTS_HTML = r"""<!doctype html>
         <div id="event-edit-inline-error" class="edit-inline-error" role="alert" hidden></div>
         ${archivedChange ? `<div class="edit-warning">ARCHIVIERTES Ereignis: Die Kamerabibliothek bleibt strikt read-only. Nach dem Speichern erhältst du einen manuellen Änderungsauftrag mit IST- und SOLL-Zustand.</div><br>` : ""}
         <div class="edit-grid">
-          <label class="edit-field full"><span>Ereignisname</span><input id="edit-name" maxlength="160" value="${escapeHtml(event.display_title || event.name)}" ${noEvent ? "disabled" : ""}></label>
+          <label class="edit-field full"><span>${project?"Projektname":"Ereignisname"}</span><input id="edit-name" maxlength="160" value="${escapeHtml(project?event.name:(event.display_title || event.name))}" ${noEvent && !project ? "disabled" : ""}></label>
           ${noEvent ? `
             <div class="edit-field full">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px"><span>Tagessegmente</span>${structural ? `<button id="add-no-event-segment" type="button">＋ Tagessegment hinzufügen</button>` : ""}</div>
@@ -3814,7 +3818,7 @@ EVENTS_HTML = r"""<!doctype html>
         bindNoEventRows();
         document.getElementById("add-no-event-segment")?.addEventListener("click",()=>{
           const row=document.createElement("details");row.className="no-event-segment card collapse-card";row.dataset.segmentRow="1";row.open=true;row.style.cssText="display:block;padding:8px 10px;margin:6px 0";
-          row.innerHTML=`<summary style="cursor:pointer;display:flex;align-items:center;gap:6px"><strong>Neues Tagessegment</strong><span class="muted">· 00:00–23:59</span></summary><div class="no-event-segment-fields"><div class="no-event-mobile-range-title">Von–Bis</div>${noEventDayControl(fixedNoEventMonth,"",true)}<label class="edit-field no-event-start-field"><span class="no-event-desktop-caption">Von</span><input type="time" data-segment-start value="00:00" aria-label="Von"></label>${noEventDateMirror(fixedNoEventMonth ? fixedNoEventMonth+"-01" : "")}<label class="edit-field no-event-end-field"><span class="no-event-desktop-caption">Bis</span><input type="time" data-segment-end value="23:59" aria-label="Bis"></label><button type="button" data-remove-segment class="danger-button no-event-segment-remove">Entfernen</button></div>`;
+          row.innerHTML=`<summary style="cursor:pointer;display:flex;align-items:center;gap:6px"><strong>Neues Tagessegment</strong><span class="muted">· 00:00–23:59</span></summary><div class="no-event-segment-fields"><div class="no-event-mobile-range-title">Von–Bis</div>${noEventDayControl(fixedNoEventMonth,"",true,project)}<label class="edit-field no-event-start-field"><span class="no-event-desktop-caption">Von</span><input type="time" data-segment-start value="00:00" aria-label="Von"></label>${noEventDateMirror(fixedNoEventMonth ? fixedNoEventMonth+"-01" : "")}<label class="edit-field no-event-end-field"><span class="no-event-desktop-caption">Bis</span><input type="time" data-segment-end value="23:59" aria-label="Bis"></label><button type="button" data-remove-segment class="danger-button no-event-segment-remove">Entfernen</button></div>`;
           container.appendChild(row);bindNoEventRows();row.querySelector("[data-segment-day]")?.focus();
         });
       }
@@ -3872,7 +3876,7 @@ EVENTS_HTML = r"""<!doctype html>
         ...(context._manual_structure_change_id
           ? {manual_structure_change_id:context._manual_structure_change_id}
           : {}),
-        event_name: noEvent ? String(context.event.name || "Ohne Ereignis") : document.getElementById("edit-name").value,
+        event_name: noEvent && !context.event.project_anchor_date ? String(context.event.name || "Ohne Ereignis") : document.getElementById("edit-name").value,
         notes: document.getElementById("edit-notes").value,
       };
       if (structural) {

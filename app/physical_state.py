@@ -5,6 +5,7 @@ from pathlib import PurePosixPath
 from typing import Any
 import json
 
+from app.event_naming import event_folder_year
 from app.event_layout import layout_paths
 from app.external_changes import record_notice, resolve_notice_key
 
@@ -78,12 +79,12 @@ def capture_placement_snapshot(
     ]
     if not rows:
         event = connection.execute(
-            "SELECT start_datetime,folder_name FROM events WHERE id=?",
+            "SELECT start_datetime,folder_name,project_anchor_date FROM events WHERE id=?",
             (event_id,),
         ).fetchone()
         if event is not None:
             prefix = PurePosixPath(
-                str(event["start_datetime"] or "")[:4],
+                event_folder_year(event),
                 str(event["folder_name"] or ""),
             )
             fallback = connection.execute(

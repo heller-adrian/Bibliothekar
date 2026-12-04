@@ -18,6 +18,7 @@ import os
 import stat
 import uuid
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.event_access import event_file_rows, event_source_jobs
 from app.event_leaf_layouts import (
@@ -522,8 +523,7 @@ def _expected_file_prefix(
         ),
     ).fetchone()
 
-    start = str(event.get("start_datetime") or "")
-    year = start[:4]
+    year = event_folder_year(event)
     folder = str(event.get("folder_name") or "").strip()
     parts: list[str] = []
     if len(year) == 4 and year.isdigit():
@@ -605,7 +605,7 @@ def _snapshot_from_inventory(
     missing_ids = sorted(set(expected_files) - set(observed_known))
     duplicate_ids = sorted(file_id for file_id, count in known_counts.items() if count != 1)
 
-    expected_year = str(event.get("start_datetime") or "")[:4]
+    expected_year = event_folder_year(event)
     expected_folder = str(event.get("folder_name") or "").strip()
     expected_root = (
         PurePosixPath(expected_year, expected_folder).as_posix()
@@ -1121,7 +1121,7 @@ def detect_event_structure_change(
                 # Persist the observed deletion as the same dismissible
                 # external-change notice used for removed full event roots.
                 event_prefix = (
-                    str(event.get("start_datetime") or "")[:4]
+                    event_folder_year(event)
                     + "/"
                     + str(event.get("folder_name") or "")
                     + "/"
@@ -2071,7 +2071,7 @@ def prepare_archived_structure_change(
         document["source_app_version"] = app_version
         document["generated_at"] = now
 
-    year = str(event["start_datetime"] or "")[:4]
+    year = event_folder_year(event)
     folder = str(event["folder_name"])
     prepared = (
         _archive_structure_helper_root(workspace_path, work_root)
@@ -2109,7 +2109,7 @@ def _bound_archive_document(archive_root: Path, event: Any, detected: dict[str, 
     the unchanged, hash-verified family inventory are required by the caller.
     Keep the bindings alive until its SQLite commit, rejecting replacements.
     """
-    year = str(event["start_datetime"] or "")[:4]
+    year = event_folder_year(event)
     expected = _safe_rel((detected.get("root_rename") or {}).get("new_path")
                          or f"{year}/{event['folder_name']}")
     if len(PurePosixPath(expected).parts) != 2 or PurePosixPath(expected).parts[0] != year:

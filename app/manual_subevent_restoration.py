@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from pathlib import Path, PurePosixPath
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.event_inventory import scan_event_inventory
 from app.event_structure_changes import (
@@ -77,7 +78,7 @@ def restore_applied_subevents(database_path: Path, workspace_path: Path, change_
         initial_signature = str(detected.get("signature") or "")
         job_id = str(row["job_id"])
         event_id = str(row["event_id"])
-        event_prefix = str(event["start_datetime"])[:4] + "/" + str(event["folder_name"]) + "/"
+        event_prefix = event_folder_year(event) + "/" + str(event["folder_name"]) + "/"
 
     root = shared_work_root(workspace_path).resolve(strict=True)
     # Full SHA scan before the first filesystem write. Never trust a fast-size

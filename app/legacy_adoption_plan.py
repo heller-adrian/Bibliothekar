@@ -21,7 +21,7 @@ from app.event_layout import ensure_event_layout_snapshot, get_global_default, l
 from app.event_leaf_layouts import effective_leaf_layouts
 from app.event_naming import (
     naming_from_library_settings, naming_snapshot_for_new_event,
-    render_event_folder_name, render_no_event_folder_name,
+    project_name, render_event_folder_name, render_no_event_folder_name, render_project_folder_name,
 )
 from app.event_structure import continuous_event_bounds
 from app.filename_collisions import capture_stem, has_capture_fraction, numbered_stem
@@ -93,6 +93,8 @@ def _existing_event(connection, event_id):
     if row is None:
         raise AdoptionError("Das ausgewählte Archivereignis ist nicht verfügbar.")
     event = dict(row)
+    if not event.get("project_anchor_date"):
+        event.pop("project_anchor_date", None)
     if connection.execute(
         """SELECT 1 FROM event_change_requests WHERE event_id = ?
             AND status IN ('aenderbar_vorschlagen', 'aenderbar_bestaetigt')""", (event_id,),
@@ -117,12 +119,32 @@ def _existing_event(connection, event_id):
     }
 
 
-def _draft_event(connection, definition, naming, defaults, *, allow_existing=False):
+def draft_project_snapshots(definitions, previous, naming):
+    """Keep naming authority and the original date in the saved server draft."""
+    snapshots = {}
+    for definition in definitions:
+        key = definition.get("project_key")
+        if not key:
+            continue
+        if key in snapshots or definition.get("existing_id") or definition.get("event_kind") != "no_event":
+            raise AdoptionError("Ungültige oder doppelte Projektplanung.")
+        if key in previous:
+            snapshots[key] = previous[key]
+            continue
+        if not naming["project_enabled"]:
+            raise AdoptionError("Projektordner sind für diese Bibliothek deaktiviert.")
+        segments = normalize_no_event_segments(definition.get("segments"))
+        snapshots[key] = {"anchor": segments[0]["day_key"], "naming": naming}
+    return snapshots
+
+
+def _draft_event(connection, definition, naming, defaults, *, allow_existing=False, projects=None):
     if "existing_id" in definition:
         if not allow_existing:
             raise AdoptionError("Vorhandene Archivereignisse können bei der Ersteinrichtung nicht ergänzt werden.")
         return _existing_event(connection, definition["existing_id"])
     kind = definition.get("event_kind", "event")
+    project = (projects or {}).get(definition.get("project_key"))
     parent_layout = _layout(definition, defaults)
     if kind == "event":
         if definition.get("subevent_prefix_enabled") is not None:
@@ -161,18 +183,24 @@ def _draft_event(connection, definition, naming, defaults, *, allow_existing=Fal
                 raise AdoptionError("Unterereignis und Ordnerstruktur beanspruchen denselben Zielordner.")
     elif kind == "no_event":
         segments = normalize_no_event_segments(definition.get("segments"))
-        if len({segment["day_key"][:7] for segment in segments}) != 1 or definition.get("children"):
+        if (not project and len({segment["day_key"][:7] for segment in segments}) != 1) or definition.get("children"):
             raise AdoptionError("Ein Sammelordner umfasst einen Monat und besitzt keine Unterereignisse.")
         ranges = [(segment["start_datetime"], segment["end_datetime"]) for segment in segments]
         start, end = ranges[0][0], ranges[-1][1]
-        name = naming["no_event_label"]
-        folder = render_no_event_folder_name(start[:7], naming)
+        if project:
+            naming = project["naming"]
+            name = project_name(definition.get("name"))
+            folder = render_project_folder_name(name, project["anchor"], naming)
+        else:
+            name = naming["no_event_label"]
+            folder = render_no_event_folder_name(start[:7], naming)
         children = []
     else:
         raise AdoptionError("Unbekannte Ereignisart.")
     return {
         "id": _event_id(), "existing": False, "name": name, "folder_name": folder,
         "event_kind": kind, "start_datetime": start, "end_datetime": end, "ranges": ranges,
+        **({"project_anchor_date": project["anchor"]} if project else {}),
         "children": children, "segments": segments,
         "preserve_day_folders": bool(definition.get("preserve_day_folders")),
         "folder_layout": parent_layout, "leaf_layouts": {}, "naming": naming,
@@ -233,9 +261,10 @@ def preview_draft(library, job_id, draft, *, allow_existing=False, validate_only
         if len(definitions) > MAX_PLAN_ITEMS:
             raise AdoptionError(f"Pro Auftrag sind bis zu {MAX_PLAN_ITEMS} Planobjekte möglich.")
         naming = naming_snapshot_for_new_event(naming_from_library_settings(library.settings))
+        projects = draft_project_snapshots(definitions, json.loads(job["draft_json"]).get("project_snapshots", {}), naming)
         defaults = get_global_default(connection)
         events = [
-            _draft_event(connection, definition, naming, defaults, allow_existing=allow_existing)
+            _draft_event(connection, definition, naming, defaults, allow_existing=allow_existing, projects=projects)
             for definition in definitions
         ]
         intervals = _draft_intervals(events)
@@ -404,11 +433,13 @@ def preview_event_directories(library, job_id, draft, *, allow_existing=False):
     """Show planned folders without creating a plan or inspecting archive contents."""
     with database_connection(library.database_path) as connection:
         connection.execute("BEGIN")
-        if _job(connection, library.library_id, job_id)["state"] != "inventoried":
+        job = _job(connection, library.library_id, job_id)
+        if job["state"] != "inventoried":
             raise AdoptionError("Die Inventur muss zuerst abgeschlossen werden.")
         naming = naming_snapshot_for_new_event(naming_from_library_settings(library.settings))
         defaults = get_global_default(connection)
-        events = [_draft_event(connection, definition, naming, defaults, allow_existing=allow_existing)
+        projects = draft_project_snapshots(draft["events"], json.loads(job["draft_json"]).get("project_snapshots", {}), naming)
+        events = [_draft_event(connection, definition, naming, defaults, allow_existing=allow_existing, projects=projects)
                   for definition in draft["events"]]
         directories = set()
         intervals = _draft_intervals(events)
@@ -1388,9 +1419,10 @@ def create_plan(library, registry_path: Path, job_id: str, draft=None, *, draft_
         if connection.execute("SELECT 1 FROM legacy_adoption_plans WHERE job_id = ?", (job_id,)).fetchone():
             raise AdoptionError("Ein Verschiebeplan ist bereits gespeichert.")
         naming = naming_snapshot_for_new_event(naming_from_library_settings(library.settings))
+        projects = draft_project_snapshots(definitions, json.loads(job["draft_json"]).get("project_snapshots", {}), naming)
         defaults = get_global_default(connection)
         events = [
-            _draft_event(connection, definition, naming, defaults, allow_existing=allow_existing)
+            _draft_event(connection, definition, naming, defaults, allow_existing=allow_existing, projects=projects)
             for definition in definitions
         ]
         prefixes = [target_key(str(event_root_relative(event))) for event in events]

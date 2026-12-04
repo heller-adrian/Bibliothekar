@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.event_structure_changes import EventStructureChangeError, _event_state, _snapshot_from_inventory
 
@@ -65,7 +66,7 @@ def restore_applied_event_directories(
                     raise EventStructureChangeError("Restoration changed since review.")
                 expected = selected
             folder = str(event["folder_name"] or "")
-            year = str(event["start_datetime"] or "")[:4]
+            year = event_folder_year(event)
             if not year.isdigit() or len(year) != 4 or not folder:
                 raise EventStructureChangeError("The event root is not unambiguous.")
             for relative in sorted(expected):

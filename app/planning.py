@@ -322,6 +322,17 @@ def _released_archive_family_ids(
     return {int(row["family_id"]) for row in rows}
 
 
+RELEASED_ARCHIVE_FAMILY_PREDICATE = """ff.selected_capture_time IS NOT NULL
+    AND marker.archive_origin=1
+    AND EXISTS (
+        SELECT 1 FROM files rf
+        WHERE rf.family_id=ff.id
+          AND rf.current_root_kind='shared_workspace'
+          AND (rf.current_relative_path LIKE 'Freigewordene Archivdateien/%'
+               OR rf.current_relative_path LIKE 'Released Archive Files/%')
+    )"""
+
+
 def list_global_released_archive_groups(
     database_path: Path,
     *,
@@ -331,7 +342,7 @@ def list_global_released_archive_groups(
     """Globaler freier SSD-Bestand, der aus abgeschlossenen Archivänderungen stammt."""
     with database_connection(database_path) as connection:
         rows = connection.execute(
-            """SELECT
+            f"""SELECT
                    marker.job_id,
                    marker.family_id,
                    marker.released_start_datetime,
@@ -347,19 +358,12 @@ def list_global_released_archive_groups(
                JOIN file_families ff ON ff.id=marker.family_id
                JOIN jobs j ON j.id=marker.job_id
                LEFT JOIN files f ON f.family_id=ff.id
-               WHERE ff.selected_capture_time IS NOT NULL
-                 AND marker.archive_origin=1
+               WHERE {RELEASED_ARCHIVE_FAMILY_PREDICATE}
                  AND NOT EXISTS (
                      SELECT 1 FROM event_assignments ea
                      JOIN events e ON e.id=ea.event_id
                      WHERE ea.family_id=ff.id
                        AND e.status IN ('draft','planned','applied','archived')
-                 )
-                 AND EXISTS (
-                     SELECT 1 FROM files rf
-                     WHERE rf.family_id=ff.id
-                       AND rf.current_root_kind='shared_workspace'
-                       AND (rf.current_relative_path LIKE 'Freigewordene Archivdateien/%' OR rf.current_relative_path LIKE 'Released Archive Files/%')
                  )
                GROUP BY marker.job_id,marker.family_id,
                         marker.released_start_datetime,marker.released_end_datetime,

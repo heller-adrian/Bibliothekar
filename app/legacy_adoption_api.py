@@ -96,6 +96,7 @@ class EventDefinition(BaseModel):
     existing_id: str | None = Field(default=None, min_length=1, max_length=180)
     event_kind: Literal["event", "no_event"] = "event"
     name: str = Field(default="", max_length=180)
+    project_key: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     start_date: str | None = None
     end_date: str | None = None
     start_time: str | None = None
@@ -621,7 +622,10 @@ def install_legacy_adoption_routes(app, *, context, registry_path, source_root_p
                 result["draft_revision"] = item["draft_revision"]
                 result["scan_generation"] = item["scan_generation"]
                 result["layout_default"] = get_global_default(connection)
-                result["subevent_prefix_enabled"] = naming_from_library_settings(library.settings)["subevent_prefix_enabled"]
+                naming = naming_from_library_settings(library.settings)
+                result["subevent_prefix_enabled"] = naming["subevent_prefix_enabled"]
+                result["project_enabled"] = naming["project_enabled"]
+                result["draft"].pop("project_snapshots", None)
                 result["review_count"] = review_count(connection, job_id, result["plan"].get("id"))
             reopen = result["reopen"]
             if ((attempt.get("state") == "completed" and not result["plan"])
@@ -833,6 +837,12 @@ def install_legacy_adoption_routes(app, *, context, registry_path, source_root_p
             revision = draft.revision + 1
             previous = json.loads(item["draft_json"])
             saved = draft.model_dump(exclude_none=True, exclude={"revision"})
+            from app.legacy_adoption_plan import draft_project_snapshots
+            projects = draft_project_snapshots(
+                saved["events"], previous.get("project_snapshots", {}), naming_from_library_settings(library.settings)
+            )
+            if projects:
+                saved["project_snapshots"] = projects
             saved["file_exclusions"] = previous.get("file_exclusions", {})
             saved["file_partners"] = previous.get("file_partners", {})
             saved["metadata_review_pending"] = {

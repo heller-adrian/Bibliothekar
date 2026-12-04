@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.event_inventory import scan_event_inventory
 from app.event_structure_changes import (
@@ -69,7 +70,7 @@ def undo_manual_applied_change(db: Path, workspace: Path, change_id: str) -> dic
     if root_change:
         renames.append((str(root_change["new_path"]),str(root_change["old_path"])))
     for child in snapshot.get("child_renames") or []:
-        folder=str(event["start_datetime"])[:4]+"/"+str(event["folder_name"])+"/"
+        folder=event_folder_year(event)+"/"+str(event["folder_name"])+"/"
         renames.append((folder+str(child["new_folder"]),folder+str(child["old_folder"])))
     moved_files = snapshot.get("file_moves") or []
     if renames and moved_files:
@@ -99,7 +100,7 @@ def undo_manual_applied_change(db: Path, workspace: Path, change_id: str) -> dic
             raise EventStructureChangeError("Original folder destination is occupied or missing.")
         directory_renames.append((src,dst))
     added = []
-    prefix=str(event["start_datetime"])[:4]+"/"+str(event["folder_name"])+"/"
+    prefix=event_folder_year(event)+"/"+str(event["folder_name"])+"/"
     for value in snapshot.get("directory_added") or []:
         path=_checked_path(root,prefix+str(value))
         if path.exists() and not path.is_dir():

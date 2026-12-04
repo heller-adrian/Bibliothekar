@@ -2339,8 +2339,9 @@ def test_cancel_review_batch_rolls_back_only_its_files_and_resumes(fresh_main, m
 
 @pytest.mark.parametrize("fresh_main", [True], indirect=True, ids=["year-boundary"])
 @pytest.mark.parametrize("execution", ["manual", "script"])
+@pytest.mark.parametrize("project", [False, True], ids=["event", "project"])
 def test_repeated_camera_names_survive_cross_year_adoption_and_archive_lifecycle(
-    fresh_main, monkeypatch, synthetic_dataset, execution,
+    fresh_main, monkeypatch, synthetic_dataset, execution, project,
 ):
     from hashlib import sha256
     from io import BytesIO
@@ -2457,10 +2458,18 @@ def test_repeated_camera_names_survive_cross_year_adoption_and_archive_lifecycle
 
     photos("2025/first", "2025:07:01 12:00:00")
     photos("2026/second", "2026:01:01 10:00:00")
-    client = _onboard(fresh_main)
+    client = _onboard(fresh_main, confirm_preferences=not project)
+    segments = [{"day_key": day} for day in ("2025-07-01", "2026-01-01")]
+    if project:
+        _json(client, "PUT", "/api/settings/event-naming", json={
+            "project_enabled": True, "project_include_year": True,
+            "project_include_month": True, "project_include_day": True,
+        })
+        _json(client, "POST", "/api/setup/preferences/continue")
     _adopt(client)
     plan, paths = adopt({"events": [{
         "name": "Cross-year", "start_date": "2025-07-01", "end_date": "2026-01-01",
+        **({"event_kind": "no_event", "project_key": "a" * 32, "segments": segments} if project else {}),
         "folder_layout": {"input_path": "All/JPG", "layout": {"version": 2, "nodes": [
             {"id": "all", "name": "All", "children": [{"id": "jpg", "name": "JPG"}]},
             {"id": "export", "name": "Export", "role": "export"},
@@ -2470,6 +2479,9 @@ def test_repeated_camera_names_survive_cross_year_adoption_and_archive_lifecycle
     event_id, anchor = event["id"], catalogue_job_id(plan)
     root = archive / event_root_relative(event)
     assert root.parent.name == "2025"
+    if project:
+        assert root.name == "2025-07-01 - Project - Cross-year"
+        assert event["project_anchor_date"] == "2025-07-01"
     stems = ("20250701_120000_Fuji-X-T5", "20260101_100000_Fuji-X-T5") if execution == "script" else (
         "DSCF0763_001", "DSCF0763_002",
     )
@@ -2526,12 +2538,14 @@ def test_repeated_camera_names_survive_cross_year_adoption_and_archive_lifecycle
         assert file_proofs(document) == file_proofs(saved)
         for key in ("id", "name", "folder_name", "start_datetime", "end_datetime", "revision"):
             assert document["event"][key] == saved["event"][key], key
+        if project:
+            assert document["event"]["project_anchor_date"] == saved["event"]["project_anchor_date"] == "2025-07-01"
         return files
 
     files = check_catalogue(root)
     verified = verify_event_archive(database, archive, anchor, event_id, workspace_path=workspace)
     assert verified["verified"], verified
-    renamed = root.with_name("2025-07-01 - Renamed")
+    renamed = root.with_name("2025-07-01 - Project - Renamed" if project else "2025-07-01 - Renamed")
     preview = {
         "event_kind": "event", "event_name": "Renamed", "parent_folder": renamed.name,
         "child_folder": "", "uses_time_range": False, "preserve_day_folders": False,
@@ -2540,8 +2554,13 @@ def test_repeated_camera_names_survive_cross_year_adoption_and_archive_lifecycle
         "selected_family_ids": sorted({row["family_id"] for row in files}),
         "_folder_layout_explicit": True, "folder_layout": event["folder_layout"],
     }
-    change = propose_event_change(database, anchor, event_id, preview, event_name="Renamed",
-                                  archive_root=archive, workspace_path=workspace)["change_request_id"]
+    if project:
+        change = _json(client, "POST", f"/api/change-requests/{event_id}/propose?job_id={anchor}", status=201, json={
+            **preview, "event_kind": "no_event", "no_event_segments": segments,
+        })["change_request_id"]
+    else:
+        change = propose_event_change(database, anchor, event_id, preview, event_name="Renamed",
+                                      archive_root=archive, workspace_path=workspace)["change_request_id"]
     confirm_event_change(database, change, archive, workspace)
     assistant = build_archive_change_assistant(database, archive, workspace, change, scan_live=True)
     assert [item["kind"] for item in assistant["operations"]] == ["rename_archive_folder", "replace_event_document"]
@@ -2585,11 +2604,14 @@ def test_repeated_camera_names_survive_cross_year_adoption_and_archive_lifecycle
 
     refiling = _json(client, "POST", f"/api/jobs/{anchor}/events", json={
         "event_kind": "event", "event_name": "Refiled", "start_date": "2025-07-01", "end_date": "2026-01-01",
+        **({"event_kind": "no_event", "project": True, "no_event_segments": segments} if project else {}),
         "selected_day_keys": ["2025-07-01", "2026-01-01"],
         "selected_family_ids": sorted({row["family_id"] for row in files}),
         "folder_layout": event["folder_layout"],
     })["parent_event"]
     new_event, new_job = refiling["id"], refiling["job_id"]
+    summary = _json(client, "GET", "/api/workspace/summary?jobs=&physical_refresh=false")
+    assert [group["event_id"] for group in summary["planning_overview"]["event_groups"]] == [new_event]
     library = resolve_library_context(registry, "main")
     compat = main.compatibility_workspace_root(library)
     sorting = build_event_sort_plan(database, new_job, new_event, compat, verify_sha256=True)

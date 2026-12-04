@@ -8,6 +8,20 @@ from __future__ import annotations
 import json
 
 UI_TRANSLATIONS = {
+  "Projekt": "Project",
+  "+ Projekt": "+ Project",
+  "Projektordner": "Project folders",
+  "Projektordner verwenden": "Enable project folders",
+  "Projektname": "Project name",
+  "Projektname fehlt.": "Enter a project name.",
+  "Projekt erstellen": "Create project",
+  "Projektzusatz": "Project label",
+  "Projektzusatz verwenden": "Include the project label",
+  "Monat einbeziehen": "Include month",
+  "Tag einbeziehen": "Include day",
+  "Der erste Aufnahmetag bei der Anlage bestimmt das Datum im Ordnernamen.": "The earliest capture date at creation determines the folder name date.",
+  "Projektordner sind für diese Bibliothek deaktiviert.": "Project folders are disabled for this library.",
+  "Schließe zuerst die Archivfreigabe ab, um daraus ein Projekt zu erstellen.": "Complete the archive release before creating a project from these files.",
   "Bestehendes Unterereignis ohne eigenen Ereignisordner": "Existing subevent without a dedicated event folder",
   "Die event.json im Archiv entspricht noch nicht der vorbereiteten Datei.": "The event.json in the archive does not yet match the prepared file.",
   "Unterordnerstruktur": "Subfolder Layout",

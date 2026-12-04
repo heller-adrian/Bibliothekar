@@ -54,13 +54,18 @@ if [[ -n "$previous_image" ]]; then
     docker pull "$stable_112"
     docker pull "$previous_rc3"
     methods+=(upgrade-112 upgrade-112-removable upgrade-113-rc3 upgrade-113-rc3-removable catalog)
+    if [[ "$(printf '%s\n' 1.1.4 "$ADOPTION_SMOKE_VERSION" | sort -V | head -n1)" == 1.1.4 ]]; then
+      stable_113="ghcr.io/heller-adrian/bibliothekar@sha256:e150bdf033e4ed9584facc1a67f570062e997bd7dd9e1e0a30ffddc30d6852da"
+      docker pull "$stable_113"
+      methods+=(upgrade-113-stable)
+    fi
   fi
 fi
 
 start_container() {
   local -a extra=()
   case "$method" in
-    upgrade-112|upgrade-113-rc3) extra+=(--user 568:568 --cap-drop ALL -e KAMERA_SOURCE_HELPER_ENABLED=false) ;;
+    upgrade-112|upgrade-113-rc3|upgrade-113-stable) extra+=(--user 568:568 --cap-drop ALL -e KAMERA_SOURCE_HELPER_ENABLED=false) ;;
     upgrade-112-removable|upgrade-113-rc3-removable) extra+=(--privileged -e KAMERA_SOURCE_HELPER_ENABLED=true) ;;
   esac
   if [[ "$method" == catalog ]]; then
@@ -158,6 +163,7 @@ XML
     upgrade-112-rc1|upgrade-112-rc1-prepared) initial_image="$previous_rc1"; previous_version=1.1.2 ;;
     upgrade-112|upgrade-112-removable) initial_image="$stable_112"; previous_version=1.1.2 ;;
     upgrade-113-rc3|upgrade-113-rc3-removable) initial_image="$previous_rc3"; previous_version=1.1.3 ;;
+    upgrade-113-stable) initial_image="$stable_113"; previous_version=1.1.3 ;;
     upgrade-100) initial_image="$stable_100" ;;
   esac
   container="$(start_container "$initial_image")"
@@ -178,7 +184,7 @@ XML
       upgrade-112-rc1) fixture=1.1.2-RC1 ;;
     esac
     echo "Upgrade from $fixture retained the registered archive, receipt and SHA-256 on native ZFS."
-  elif [[ "$method" == upgrade-112 || "$method" == upgrade-112-removable || "$method" == upgrade-113-rc3* ]]; then
+  elif [[ "$method" == upgrade-112 || "$method" == upgrade-112-removable || "$method" == upgrade-113-rc3* || "$method" == upgrade-113-stable ]]; then
     if [[ "$method" == *-removable ]]; then assert_removable_runtime; fi
     ADOPTION_SMOKE_XMP=0 ADOPTION_SMOKE_VERSION="$previous_version" python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" script
     if [[ "$method" == upgrade-113-rc3* ]]; then
@@ -200,6 +206,9 @@ XML
     container="$(start_container "$image")"
     python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade
     sha256sum --check "$scratch/upgrade-archive.sha256"
+    if [[ "$method" == upgrade-113-stable ]]; then
+      echo "Upgrade from Stable 1.1.3 retained the registered archive, receipt and SHA-256 on native ZFS."
+    fi
     echo "Upgrade from $previous_version retained the registered archive, receipt and SHA-256 on native ZFS."
     if [[ "$method" == *-removable ]]; then
       assert_removable_runtime
@@ -210,10 +219,14 @@ XML
     docker rm "$container" >/dev/null
     container=""
     sudo cmp "$install_root/appdata-backup/instance.json" "$install_root/appdata/instance.json"
+    # Identity recovery checks databases already migrated to the running schema.
+    # Keep the separate pre-upgrade backup for the older image.
+    sudo install -d -m 0700 "$install_root/appdata-restore-backup"
+    sudo cp -a "$install_root/appdata/." "$install_root/appdata-restore-backup/"
     sudo install -d -m 0700 "$install_root/appdata-retained"
     for part in config database logs; do
       sudo mv "$install_root/appdata/$part" "$install_root/appdata-retained/"
-      sudo cp -a "$install_root/appdata-backup/$part" "$install_root/appdata/"
+      sudo cp -a "$install_root/appdata-restore-backup/$part" "$install_root/appdata/"
     done
     container="$(start_container "$image")"
     if [[ "$method" == *-removable ]]; then assert_removable_runtime; fi
@@ -225,6 +238,16 @@ XML
     fi
     docker stop "$container" >/dev/null
     docker rm "$container" >/dev/null
+    if [[ "$(printf '%s\n' 1.1.4 "$ADOPTION_SMOKE_VERSION" | sort -V | head -n1)" == 1.1.4 ]]; then
+      # Use the cold pre-upgrade data with its original directory identities.
+      # An older application must refuse to open the migrated project schema.
+      sudo install -d -m 0700 "$install_root/appdata-upgraded"
+      for part in config database logs; do
+        sudo mv "$install_root/appdata/$part" "$install_root/appdata-upgraded/"
+        sudo mv "$install_root/appdata-retained/$part" "$install_root/appdata/"
+      done
+      sudo rsync -a --checksum --delete "$install_root/appdata-backup/." "$install_root/appdata/."
+    fi
     container="$(start_container "$initial_image")"
     if [[ "$method" == *-removable ]]; then assert_removable_runtime; fi
     ADOPTION_SMOKE_VERSION="$previous_version" python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" upgrade
@@ -236,8 +259,10 @@ XML
       python qa/release/smoke_legacy_adoption.py "$container" "$source" "$archive" "$install_root/appdata" archive-inventory
     elif [[ "$method" == upgrade-112-removable ]]; then
       echo "The legacy privileged profile reopened its existing catalogue after image rollback."
-    else
+    elif [[ "$method" == upgrade-113-rc3* ]]; then
       echo "$method reopened its existing catalogue after rollback to RC3."
+    else
+      echo "The Stable 1.1.3 profile restored the cold AppData backup and reopened its catalogue."
     fi
   elif [[ "$method" == upgrade-112-rc1-prepared ]]; then
     export ADOPTION_SMOKE_HANDOFF="$scratch/rc1-prepared.json"

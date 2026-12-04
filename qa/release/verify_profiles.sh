@@ -29,3 +29,7 @@ Switching the same installation between source profiles preserved libraries, imp
 EOF
 
 test "$(grep -Fxc 'Upgrade resolved the RC3 XMP inventory notice without changing the archive.' "$1")" = 2
+if [[ "$(printf '%s\n' 1.1.4 "${2:-1.1.3}" | sort -V | head -n1)" == 1.1.4 ]]; then
+  grep -Fxq 'Upgrade from Stable 1.1.3 retained the registered archive, receipt and SHA-256 on native ZFS.' "$1"
+  grep -Fxq 'The Stable 1.1.3 profile restored the cold AppData backup and reopened its catalogue.' "$1"
+fi

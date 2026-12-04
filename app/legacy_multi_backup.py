@@ -16,6 +16,7 @@ import stat
 
 from app.database import database_connection
 from app.event_access import event_file_rows, register_source_jobs, sync_event_source_jobs
+from app.event_naming import event_folder_year
 from app.workspace_layout import shared_work_root
 
 
@@ -213,7 +214,7 @@ def _normalize_one(
         return None
     if str(legacy.get("event_kind") or "event") != str(target.get("event_kind") or "event"):
         return None
-    if _has_physical_evidence(connection, legacy):
+    if target.get("project_anchor_date") or _has_physical_evidence(connection, legacy):
         return None
 
     tree_ids = _event_tree_ids(connection, legacy_id)
@@ -378,7 +379,7 @@ def _legacy_case(connection: Any, legacy_event_id: str) -> tuple[dict[str, Any],
 
 
 def _legacy_source_relative(legacy: dict[str, Any], target: dict[str, Any]) -> PurePosixPath:
-    year = str(target.get("start_datetime") or legacy.get("start_datetime") or "")[:4]
+    year = event_folder_year(target) or event_folder_year(legacy)
     if len(year) != 4 or not year.isdigit():
         raise LegacyMultiBackupError("Das Jahr des Legacy-Ereignisses ist ungültig.")
     folder = str(legacy.get("folder_name") or target.get("folder_name") or "").strip()
@@ -398,7 +399,7 @@ def _legacy_source_relative(legacy: dict[str, Any], target: dict[str, Any]) -> P
 
 
 def _target_relative(target: dict[str, Any]) -> PurePosixPath:
-    year = str(target.get("start_datetime") or "")[:4]
+    year = event_folder_year(target)
     folder = str(target.get("folder_name") or "").strip()
     if len(year) != 4 or not year.isdigit() or not folder:
         raise LegacyMultiBackupError("Das kanonische Ziel besitzt keinen gültigen Ereignispfad.")

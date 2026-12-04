@@ -99,13 +99,13 @@ The repository provides a [Compose example](compose.example.yaml) for a TrueNAS 
 4. Deploy the Custom App and finish the web-based setup. Back up app data and your database before upgrading.
 
 ```text
-Image: ghcr.io/heller-adrian/bibliothekar:1.1.2
+Image: ghcr.io/heller-adrian/bibliothekar:1.1.3
 Web UI: http://<your-truenas-host>:30044
 ```
 
-**Release candidate version:** 1.1.3 (`v1.1.3-rc.3`). Check the release page for availability and the qualified image digest.
+**Release candidate version:** 1.1.4 (`v1.1.4-rc.1`). Check the release page for availability and the qualified image digest.
 
-**Stable version:** 1.1.2. Verify that the [GitHub Release](https://github.com/heller-adrian/Bibliothekar/releases) and the corresponding GHCR image have actually been published before installing it. For reproducible deployments, pin a numbered image tag or digest. The floating image tag is `ghcr.io/heller-adrian/bibliothekar:latest`.
+**Stable version:** 1.1.3. Verify that the [GitHub Release](https://github.com/heller-adrian/Bibliothekar/releases) and the corresponding GHCR image have actually been published before installing it. For reproducible deployments, pin a numbered image tag or digest. The floating image tag is `ghcr.io/heller-adrian/bibliothekar:latest`.
 
 | Container path | Use | Mount |
 | --- | --- | --- |

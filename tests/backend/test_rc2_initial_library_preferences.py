@@ -28,7 +28,8 @@ def test_new_library_must_set_preferences_before_adoption_choice(fresh_main):
     assert 'id="first-library-next"' in response.text
     assert ui_shell.EVENT_PREFERENCES_CSS in response.text
     assert ui_shell.EVENT_PREFERENCES_CSS in ui_shell.BIBLIOTHEKAR_0311_CSS
-    assert response.text.count('<details class="bk-settings-card"') == 4
+    assert 'id="bk-project-enabled"' in response.text
+    assert response.text.count('<details class="bk-settings-card"') == 5
     assert "Schritt 2 von 3" not in response.text
     assert _json(client, "POST", "/api/setup/adoption", status=409,
                  json={"decision": "adopting"})["code"] == "initial_setup_required"
@@ -54,9 +55,11 @@ def test_library_specific_preferences_survive_restart_skip_and_second_library(fr
     naming.update({
         "no_event_label": "Meine Sammlung", "include_year": True,
         "subevent_include_time": True,
+        "project_enabled": True, "project_label": "Projekt", "project_include_day": True,
     })
     saved = _json(client, "PUT", "/api/settings/event-naming", json=naming)
     assert saved["no_event_label"] == "Meine Sammlung"
+    assert saved["project_enabled"] is True and saved["project_label"] == "Projekt"
     layout = _json(client, "GET", "/api/settings/event-folder-layout")
     modified = {
         "structure_enabled": True,
@@ -98,6 +101,7 @@ def test_library_specific_preferences_survive_restart_skip_and_second_library(fr
     other_id = other["library_id"]
     assert other_id != "main"
     other_naming = _json(restarted, "GET", "/api/settings/event-naming", library=other_id)
+    assert other_naming["project_enabled"] is False and other_naming["project_label"] == "Project"
     other_layout = _json(restarted, "GET", "/api/settings/event-folder-layout", library=other_id)
     assert other_naming["library_id"] == other_id
     assert other_naming["no_event_label"] != "Meine Sammlung"

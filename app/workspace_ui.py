@@ -1508,6 +1508,7 @@ WORKSPACE_HTML = r"""<!doctype html>
           Ohne Ereignis
         </button>
 
+        <button id="project-button" type="button" hidden>Projekt</button>
         <button id="existing-no-event-button" type="button" hidden aria-hidden="true" tabindex="-1">Zu bestehendem Ohne Ereignis</button>
 
         <button
@@ -1660,7 +1661,7 @@ WORKSPACE_HTML = r"""<!doctype html>
 
       <div class="form-grid">
         <label class="full-width">
-          <span>Ereignisname</span>
+          <span id="event-name-label">Ereignisname</span>
 
           <input
             id="event-name"
@@ -1850,6 +1851,7 @@ WORKSPACE_HTML = r"""<!doctype html>
 
     const noEventButton =
       document.getElementById("no-event-button");
+    const projectButton = document.getElementById("project-button");
     let noEventLabel = "Ohne Ereignis";
     let globalSubeventDateMode = "start";
     let globalSubeventIncludeYear = false;
@@ -1857,6 +1859,7 @@ WORKSPACE_HTML = r"""<!doctype html>
     let globalSubeventPrefixEnabled = true;
 
     function applyEventNamingSettings(value={}) {
+      if (projectButton) projectButton.hidden = !value.project_enabled;
       noEventLabel = String(value.no_event_label || "Ohne Ereignis").trim() || "Ohne Ereignis";
       globalSubeventDateMode = String(value.subevent_date_mode || "start");
       globalSubeventIncludeYear = Boolean(value.subevent_include_year);
@@ -3397,6 +3400,7 @@ WORKSPACE_HTML = r"""<!doctype html>
             selectionLabel.textContent = reviewCount?"Prüffälle":"Bereit zum Einsortieren";
             newEventButton.disabled = true;
             noEventButton.disabled = true;
+            projectButton.disabled = true;
             existingNoEventButton.disabled = true;
 
             structurePreview.classList.add("rich-preview");
@@ -3713,6 +3717,7 @@ WORKSPACE_HTML = r"""<!doctype html>
       // eine bequeme Vorbelegung, aber keine Voraussetzung für neue Ziele.
       newEventButton.disabled = !workspace;
       noEventButton.disabled = !workspace;
+      projectButton.disabled = !workspace;
       // Eine bestehende Monats-Sammlung braucht weiterhin wenigstens einen
       // ausgewählten Tag, damit der passende Monat eindeutig ist.
       existingNoEventButton.disabled = !workspace || !hasSelection;
@@ -3814,6 +3819,9 @@ WORKSPACE_HTML = r"""<!doctype html>
     }
 
     function lockedMonthDayControls(dayKey, locked) {
+      if (dialogMode === "project") {
+        return `<label class="no-event-day-field"><span>Tag</span><input data-segment-day type="date" value="${escapeHtml(dayKey)}" ${locked?"disabled":""}></label>`;
+      }
       const monthKey=activeNoEventMonthKey(dayKey) || String(dayKey||"").slice(0,7);
       if (!/^\d{4}-\d{2}$/.test(monthKey)) {
         return `<label class="no-event-day-field"><span class="no-event-desktop-caption">Tag</span><select data-segment-day ${locked?"disabled":""}><option value="${escapeHtml(dayKey)}">${escapeHtml(String(dayKey||"").slice(8,10)||"—")}</option></select></label>`;
@@ -4327,16 +4335,18 @@ WORKSPACE_HTML = r"""<!doctype html>
     function collectCreateSubevents(){return [...createSubeventList.querySelectorAll("[data-create-subevent]")].map(row=>{const name=row.querySelector("[data-create-child-name]")?.value?.trim()||"",sd=row.querySelector("[data-create-child-start-date]")?.value||"",st=row.querySelector("[data-create-child-start-time]")?.value||"00:00",ed=row.querySelector("[data-create-child-end-date]")?.value||"",et=row.querySelector("[data-create-child-end-time]")?.value||"23:59";return{name,start_datetime:`${sd}T${st}:00`,end_datetime:`${ed}T${et}:59`,...row.folderOptions()};});}
 
     function syncCreateEventLayout(){
-      const noEvent=["no_event","existing_no_event"].includes(dialogMode);
+      const noEvent=dialogMode!=="event";
       createEventLayout.hidden=Boolean(existingParentEvent?.value || activeNoEventTarget);
       createSubfoldersRow.hidden=noEvent;
     }
 
     async function openEventDialog(mode){
-      dialogMode=mode;const dated=selectedDatedGroups(),noEvent=mode==="no_event"||mode==="existing_no_event",existingNoEvent=mode==="existing_no_event";activeNoEventTarget=null;
+      dialogMode=mode;const dated=selectedDatedGroups(),project=mode==="project",noEvent=mode!=="event",existingNoEvent=mode==="existing_no_event";activeNoEventTarget=null;
       const parentCandidates=noEvent?[]:plannedParentCandidates(dated);existingParentRow.hidden=noEvent||parentCandidates.length===0;
       if(!existingParentRow.hidden){existingParentEvent.innerHTML=`<option value="">Neues Ereignis anlegen</option>`+parentCandidates.map(parent=>`<option value="${escapeHtml(parent.id)}">${escapeHtml(parent.name)} · ${escapeHtml(String(parent.start_datetime||"").slice(0,10))}</option>`).join("");existingParentEvent.value="";}else existingParentEvent.innerHTML="";
-      eventName.value=noEvent?noEventLabel:"";eventName.disabled=noEvent;dialogTitle.textContent=existingNoEvent?("Zu bestehendem „"+noEventLabel+"“ hinzufügen"):(noEvent?("Als „"+noEventLabel+"“ zuordnen"):"Ereignis erstellen");
+      eventName.value=noEvent&&!project?noEventLabel:"";eventName.disabled=noEvent&&!project;dialogTitle.textContent=project?"Projekt erstellen":existingNoEvent?("Zu bestehendem „"+noEventLabel+"“ hinzufügen"):(noEvent?("Als „"+noEventLabel+"“ zuordnen"):"Ereignis erstellen");
+      document.getElementById("event-name-label").textContent=project?"Projektname":"Ereignisname";
+      eventName.placeholder=project?"":"Zum Beispiel Urlaub";
       activeExtension=null;
       eventStartDate.value=dated.length?dated[0].day_key:"";eventEndDate.value=dated.length?dated[dated.length-1].day_key:"";eventStartTime.value="00:00";eventEndTime.value="23:59";
       eventStartDate.disabled=false;eventStartTime.disabled=false;eventEndDate.disabled=false;eventEndTime.disabled=false;eventStartDate.removeAttribute("min");eventStartDate.removeAttribute("max");eventEndDate.removeAttribute("min");eventEndDate.removeAttribute("max");
@@ -4348,29 +4358,34 @@ WORKSPACE_HTML = r"""<!doctype html>
       createEventLayout.replaceChildren(parentLayoutEditor.panel);
       parentLayoutEditor.panel.addEventListener("input",scheduleDialogPreview);
       if(existingNoEvent){const months=[...new Set(dated.map(group=>String(group.day_key||"").slice(0,7)).filter(Boolean))];noEventTargetCache=[];if(months.length){try{const d=await getJson(`/api/jobs/${encodeURIComponent(anchorJobIdForSelection())}/no-event/targets?months=${encodeURIComponent(months[0])}`);noEventTargetCache=d.targets||[];}catch(_){}}const target=noEventTargetCache[0]||null;if(target){existingNoEventTargetRow.hidden=false;existingNoEventTarget.innerHTML=`<option value="${escapeHtml(target.id)}">${escapeHtml(String(target.month_key||"").slice(5,7))} – Ohne Ereignis · ${escapeHtml(workspaceStatusLabel(target.status))}</option>`;existingNoEventTarget.value=target.id;existingNoEventTarget.disabled=true;activateNoEventTarget(target);}else renderNoEventSegmentEditor(dated.map(day=>({...day,_new:true})));}
-      else if(noEvent){renderNoEventSegmentEditor(dated.map(day=>({...day,_new:true})));await autoAttachExistingNoEventCollection();}
+      else if(noEvent){
+        renderNoEventSegmentEditor(dated.map(day=>({...day,_new:true})));
+        if(!project) await autoAttachExistingNoEventCollection();
+      }
       else{applyAutomaticFreeTimeSuggestion(dated);if(parentCandidates.length)applyExistingParentChoice();}
       syncCreateEventLayout();
       dialogPreview.textContent="Vorschau wird vorbereitet …";dialogPreview.hidden=true;calculatePreviewButton.textContent="Vorschau einblenden";saveResult.hidden=true;saveResult.textContent="";eventDialog.showModal();syncCreateEventCompactPairs();scheduleDialogPreview();
     }
 
     function collectEventPayload() {
+      const segmented = dialogMode !== "event";
       const base = {
-        event_kind: ["no_event","existing_no_event"].includes(dialogMode) ? "no_event" : "event",
+        ...(dialogMode === "project" ? {project:true} : {}),
+        event_kind: segmented ? "no_event" : "event",
         event_name: eventName.value.trim(),
         start_date: eventStartDate.value,
         end_date: eventEndDate.value,
-        uses_time_range: !["no_event","existing_no_event"].includes(dialogMode),
-        subevents: ["no_event","existing_no_event"].includes(dialogMode) ? [] : collectCreateSubevents(),
+        uses_time_range: !segmented,
+        subevents: segmented ? [] : collectCreateSubevents(),
         selected_intervals: selectedDatedGroups().map(g=>({start_datetime:g.start_datetime,end_datetime:g.end_datetime})),
         start_time: eventStartTime.value,
         end_time: eventEndTime.value,
         preserve_day_folders: preserveDayFolders.checked,
         create_subfolders: createSubfolders.checked,
         selected_day_keys: selectedDatedGroups().map(group => group.day_key),
-        existing_parent_event_id: (!["no_event","existing_no_event"].includes(dialogMode) ? (existingParentEvent?.value || null) : null)
+        existing_parent_event_id: segmented ? null : (existingParentEvent?.value || null)
       };
-      if (!["no_event","existing_no_event"].includes(dialogMode) && !base.existing_parent_event_id) {
+      if (!segmented && !base.existing_parent_event_id) {
         base.subevent_prefix_enabled=dialogSubeventPrefixEnabled;
       }
       const parentId = base.existing_parent_event_id;
@@ -4407,7 +4422,7 @@ WORKSPACE_HTML = r"""<!doctype html>
         }
       }
 
-      if (["no_event","existing_no_event"].includes(dialogMode)) {
+      if (segmented) {
         const allSegments = selectedNoEventSegments(true);
         const newSegments = selectedNoEventSegments(false);
         base.no_event_segments = activeNoEventTarget ? newSegments : allSegments;
@@ -4568,6 +4583,7 @@ WORKSPACE_HTML = r"""<!doctype html>
         const selected=selectedDatedGroups();
         const archiveIds=[...new Set(selected.map(g=>g.archive_change_request_id).filter(Boolean))];
         if (archiveIds.length) {
+          if (dialogMode === "project") throw new Error("Schließe zuerst die Archivfreigabe ab, um daraus ein Projekt zu erstellen.");
           if (archiveIds.length!==1 || selected.some(g=>g.archive_change_request_id!==archiveIds[0])) throw new Error("Bitte die freien Bereiche eines Archivauftrags getrennt auswählen.");
           const payload=collectEventPayload();
           const targetId=activeNoEventTarget?.id || existingNoEventTarget.value;
@@ -4720,6 +4736,7 @@ WORKSPACE_HTML = r"""<!doctype html>
     );
 
     loadEventNamingSettings();
+    projectButton.addEventListener("click", () => openEventDialog("project"));
 
     existingNoEventButton?.addEventListener("click", () => openEventDialog("no_event"));
 
