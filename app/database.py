@@ -524,6 +524,20 @@ def set_job_source_identity(
         )
         if duplicate is not None:
             connection.execute("UPDATE jobs SET duplicate_of_job_id=? WHERE id=?",(duplicate["id"],job_id))
+        elif allow_completed_duplicate:
+            # Terminal attempts can already own this physical source tuple in
+            # the registry. Keep that provenance and namespace the new attempt.
+            connection.execute(
+                """UPDATE jobs AS current SET duplicate_of_job_id = (
+                       SELECT previous.id FROM jobs AS previous
+                       WHERE previous.id <> current.id AND previous.operation = 'folder_import'
+                         AND previous.source_path = current.source_path
+                         AND previous.source_signature = current.source_signature
+                         AND previous.state IN ('failed', 'interrupted', 'completed')
+                       ORDER BY previous.created_at, previous.id LIMIT 1
+                   ) WHERE current.id = ? AND current.duplicate_of_job_id IS NULL""",
+                (job_id,),
+            )
     if duplicate is not None:
         raise DatabaseError("Diese Quelle wird bereits verarbeitet: " + str(duplicate["id"]))
     job = get_job(database_path, job_id)
@@ -734,7 +748,10 @@ def list_imported_media_origins(
     database_path: Path,
     *,
     exclude_job_id: str | None = None,
+    checksums: set[str] | None = None,
 ) -> list[dict[str, Any]]:
+    if checksums is not None and not checksums:
+        return []
     conditions = [
         """(j.operation IN ('folder_import','sd_import','metadata_multiple_import','legacy_adoption')
              OR f.current_root_kind='camera_archive')""",
@@ -745,6 +762,12 @@ def list_imported_media_origins(
     if exclude_job_id:
         conditions.append("f.job_id<>?")
         params.append(str(exclude_job_id))
+    if checksums is not None:
+        conditions.append("""(f.sha256_original IN (SELECT value FROM json_each(?))
+            OR (f.sha256_current IN (SELECT value FROM json_each(?))
+                AND f.current_root_kind='camera_archive'))""")
+        encoded = json.dumps(sorted(checksums))
+        params.extend((encoded, encoded))
     with database_connection(database_path) as connection:
         rows = connection.execute(
             f"""
@@ -771,7 +794,7 @@ def list_imported_media_origins(
         if (origin["current_root_kind"] == "camera_archive" and current
                 and current != origin["sha256"]):
             origins.append({**origin, "sha256": current, "size_bytes": origin["current_size_bytes"]})
-    return origins
+    return [origin for origin in origins if checksums is None or origin["sha256"] in checksums]
 
 
 def claim_next_job(
@@ -779,6 +802,7 @@ def claim_next_job(
     *,
     operation: str | None = None,
     job_id: str | None = None,
+    disabled_removable_root: Path | None = None,
 ) -> dict[str, Any] | None:
     connection = connect(
         database_path
@@ -789,40 +813,34 @@ def claim_next_job(
             "BEGIN IMMEDIATE"
         )
 
+        conditions = ["state='queued'"]
+        args = []
         if job_id is not None:
-            row=connection.execute("SELECT * FROM jobs WHERE state='queued' AND id=? AND operation='folder_import'",(job_id,)).fetchone()
-        elif operation is None:
-            row = connection.execute(
-                """
-                SELECT *
-                FROM jobs
-                WHERE state = 'queued'
-                  AND NOT (operation='sd_recheck' AND stage='waiting_for_import'
-                    AND EXISTS (SELECT 1 FROM jobs AS publishing
-                      WHERE publishing.operation='folder_import'
-                        AND publishing.state IN ('queued','copying','verifying','backup_verified',
-                          'analyzing_metadata','organizing','interrupted')))
-                ORDER BY created_at ASC, id ASC
-                LIMIT 1
-                """
-            ).fetchone()
+            conditions.extend(["id=?", "operation='folder_import'"])
+            args.append(job_id)
         else:
-            row = connection.execute(
-                """
-                SELECT *
-                FROM jobs
-                WHERE state = 'queued'
-                  AND NOT (operation='sd_recheck' AND stage='waiting_for_import'
+            conditions.append("""
+                NOT (operation='sd_recheck' AND stage='waiting_for_import'
                     AND EXISTS (SELECT 1 FROM jobs AS publishing
                       WHERE publishing.operation='folder_import'
                         AND publishing.state IN ('queued','copying','verifying','backup_verified',
-                          'analyzing_metadata','organizing','interrupted')))
-                  AND operation = ?
-                ORDER BY created_at ASC, id ASC
-                LIMIT 1
-                """,
-                (str(operation),),
-            ).fetchone()
+                          'analyzing_metadata','organizing','interrupted')
+                        AND NOT removable(publishing.operation,publishing.trigger_type,
+                                          publishing.source_device_id,publishing.source_path,publishing.result_json)))
+            """)
+            if operation is not None:
+                conditions.append("operation=?")
+                args.append(operation)
+        if disabled_removable_root is not None:
+            from app.source_profile import removable_job
+            connection.create_function("removable", 5, lambda *fields: removable_job(*fields, disabled_removable_root))
+            conditions.append("NOT removable(operation,trigger_type,source_device_id,source_path,result_json)")
+        else:
+            connection.create_function("removable", 5, lambda *_: False)
+        row = connection.execute(
+            "SELECT * FROM jobs WHERE " + " AND ".join(conditions) + " ORDER BY created_at ASC,id ASC LIMIT 1",
+            args,
+        ).fetchone()
 
         if row is None:
             connection.commit()

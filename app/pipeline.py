@@ -326,6 +326,8 @@ def source_manifest(
     progress_callback: Callable[[int, int], None] | None = None,
     cancellation_callback: Callable[[], None] | None = None,
     bytes_progress_callback: Callable[[int, int], None] | None = None,
+    *,
+    sd_card: bool = False,
 ) -> list[dict[str, Any]]:
     if not source.is_dir():
         raise PipelineError(
@@ -337,7 +339,7 @@ def source_manifest(
     for path in source.rglob("*"):
         if cancellation_callback is not None:
             cancellation_callback()
-        if not should_ignore_source_path(source, path):
+        if not should_ignore_source_path(source, path, sd_card=sd_card):
             paths.append(path)
     paths.sort()
     total_files = sum(
@@ -408,6 +410,7 @@ def copy_and_verify(
     entries: list[dict[str, Any]],
     progress_callback: Callable[[str, int, int], None] | None = None,
     cancellation_callback: Callable[[], None] | None = None,
+    staged_file_callback: Callable[[Path, os.stat_result], None] | None = None,
 ) -> None:
     if destination.exists():
         raise PipelineError(
@@ -439,6 +442,8 @@ def copy_and_verify(
         # Blöcke begrenzen die Wartezeit bis zum sicheren Abbruch.
         validate_active_roots()
         with source_path.open("rb") as src, destination_path.open("xb") as dst:
+            if staged_file_callback is not None:
+                staged_file_callback(destination_path, os.fstat(dst.fileno()))
             while True:
                 if cancellation_callback is not None:
                     cancellation_callback()

@@ -6,6 +6,7 @@ from fastapi import HTTPException
 
 from app import __version__, main
 from app.database import initialize_database
+from app.ui_shell import _shell_markup
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -13,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_0474_version_and_dock_are_single_source_of_truth():
     shell = (ROOT / "app" / "ui_shell.py").read_text()
     assert __version__ == main.DEPLOYMENT_VERSION == main.RELEASE_VERSION
-    assert f"Version <span data-bk-version>{__version__}</span>" in shell
+    assert f"Version <span data-bk-version>{__version__}</span>" in _shell_markup("import", None)
     assert "Kamerakern 0.32.11" not in shell
     assert "· Kern ${core}" not in shell
     assert 'width:48px;' in shell
@@ -86,6 +87,7 @@ def test_0474_removable_card_needs_no_saved_source_mount(tmp_path, monkeypatch):
     (card / "DCIM").mkdir(parents=True)
     (card / "DCIM" / "img.mov").write_bytes(b"video")
     monkeypatch.setattr(main, "DATABASE_FILE", db)
+    monkeypatch.setattr(main, "SOURCE_HELPER_ENABLED", True)
     monkeypatch.setattr(main, "REMOVABLE_ROOT", mount)
     monkeypatch.setattr(main, "IMPORT_ROOT", tmp_path / "missing-saved-mount")
     stats = main.api_source_folder_summary("removable", "CARD01")

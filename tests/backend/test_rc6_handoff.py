@@ -8,9 +8,8 @@ from tests.backend.test_rc1_sd_reimport import setup_live_import,direct_import_l
 
 
 def test_two_distinct_sources_overlap_without_empty_import(fixture,monkeypatch):
-    case,ws,reg,dbs,photo,context=setup_live_import(fixture,monkeypatch)
+    case,ws,reg,dbs,photo,context=setup_live_import(fixture,monkeypatch,source_root='saved')
     other=photo.parent.with_name('OTHER');other.mkdir();shutil.copy2(photo,other/photo.name)
-    monkeypatch.setattr(main,'IMPORT_ROOT',photo.parent.parent)
     requests=[]
     for name in ('CARD','OTHER'):
         requests.append(json.loads(main.api_run_folder_import({'source_root_key':'saved','source_relative_path':name,'source_mode':'folder','request_id':str(uuid.uuid4())}).body))
@@ -37,9 +36,8 @@ def test_two_distinct_sources_overlap_without_empty_import(fixture,monkeypatch):
 
 @pytest.mark.parametrize('action',['cancel','restart','catalog_changed'])
 def test_deferred_check_revalidates_and_preserves_source(fixture,monkeypatch,action):
-    case,ws,reg,dbs,photo,context=setup_live_import(fixture,monkeypatch)
+    case,ws,reg,dbs,photo,context=setup_live_import(fixture,monkeypatch,source_root='saved')
     other=photo.parent.with_name('OTHER');other.mkdir();shutil.copy2(photo,other/photo.name)
-    monkeypatch.setattr(main,'IMPORT_ROOT',photo.parent.parent)
     raw=photo.read_bytes()
     def submit(name):return json.loads(main.api_run_folder_import({'source_root_key':'saved','source_relative_path':name,'source_mode':'folder','request_id':str(uuid.uuid4())}).body)
     submit('CARD');second=submit('OTHER')
@@ -84,9 +82,9 @@ def test_deferred_check_revalidates_and_preserves_source(fixture,monkeypatch,act
 @pytest.mark.parametrize('kill_second',[False,True])
 def test_two_real_process_checks_sigkill_and_three_restarts(fixture,monkeypatch,kill_second):
     import subprocess,sys,time,signal
-    case,ws,reg,dbs,photo,context=setup_live_import(fixture,monkeypatch)
+    case,ws,reg,dbs,photo,context=setup_live_import(fixture,monkeypatch,source_root='saved')
+    monkeypatch.setenv('KAMERA_SOURCE_HELPER_ENABLED','false')
     other=photo.parent.with_name('OTHER');other.mkdir();shutil.copy2(photo,other/photo.name)
-    monkeypatch.setattr(main,'IMPORT_ROOT',photo.parent.parent)
     ids=[]
     for name in ('CARD','OTHER'):ids.append(json.loads(main.api_run_folder_import({'source_root_key':'saved','source_relative_path':name,'source_mode':'folder'}).body)['task_id'])
     (case/'sd-case.json').write_text(json.dumps({'database':str(dbs[0]),'working':str(context.work_root)}))

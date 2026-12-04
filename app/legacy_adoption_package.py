@@ -640,6 +640,52 @@ def read_manifest(library, job_id, plan_id):
         return content
 
 
+def completed_archive_backups(script, archive_identity, holding_identity):
+    """Read the exact original files retained by a completed host execution."""
+    plan_id, job_id = script["plan_id"], script["job_id"]
+    binding = script["manifest_sha256"]
+    # A cold AppData restore can change the package inode. This read-only
+    # classification still requires the catalogue digest and archive journal
+    # identities. Execution and rollback keep their existing package checks.
+    with _package(_script_package(script, job_id, plan_id)) as descriptor:
+        content = host.read_bytes(descriptor, "manifest.json")
+        if _sha(content) != binding:
+            return {}
+        manifest = json.loads(content)
+        if ((manifest["job_id"], manifest["plan_id"], manifest["library_id"])
+                != (job_id, plan_id, script["library_id"])
+                or manifest["archive_inode"] != archive_identity):
+            return {}
+        host.validate_plan(manifest)
+        journal = host.Journal(descriptor, binding)
+        with bound_file(descriptor, "journal.jsonl") as (fd, _), os.fdopen(os.dup(fd), "rb") as stream:
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    return {}
+                item = json.loads(line)
+                if item["manifest"] != binding:
+                    return {}
+                journal._apply(item)
+        if (journal.direction != "completed" or journal.latest.get("holding") != "directory_ready"
+                or journal.proofs.get("holding") != holding_identity):
+            return {}
+
+    originals = {move["source"]: move for move in manifest["moves"]}
+    backups = {
+        f"original-xmp-{index}.xmp": originals[edit["source"]]
+        for index, edit in enumerate(manifest.get("xmp_edits", ()))
+        if journal.latest.get(f"media:xmp-save:{index}") == "forward_done"
+        and journal.latest.get(f"media:xmp-install:{index}") == "forward_done"
+    }
+    backups.update({
+        f"original-{index}.json": document["original"]
+        for index, document in enumerate(manifest["documents"])
+        if document["original"] and journal.latest.get(f"original-document:{index}") == "forward_done"
+        and journal.latest.get(f"document:{index}") == "forward_done"
+    })
+    return {name: (tuple(proof["stamp"][:4]), proof["sha256"]) for name, proof in backups.items()}
+
+
 def inspect_runner(name):
     if name not in (*RUNNER_FILES, DISCOVERY_FILE):
         raise AdoptionError("Unbekannte Skriptdatei.")

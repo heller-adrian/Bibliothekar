@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import json
 import os
 import shutil
 import sys
@@ -206,6 +207,53 @@ def test_initial_setup_decision_waits_for_transient_adoption_reader(fresh_main, 
     assert not request.is_alive()
     assert [(response.status_code, response.json()) for response in responses] == [(200, {"next": "/"})]
     assert pending_initial_setup(registry) is None
+
+
+def test_second_library_creation_waits_for_transient_adoption_reader(fresh_main, monkeypatch):
+    import fcntl
+    from threading import Event, Thread
+
+    from app.legacy_adoption_mode import adoption_access
+    from app.library_registry import list_libraries
+
+    client = _onboard(fresh_main)
+    _json(client, "POST", "/api/setup/adoption", json={"decision": "skipped"})
+    startup = main.ADOPTION_STARTUP_THREAD
+    if startup is not None:
+        startup.join(timeout=10)
+        assert not startup.is_alive()
+    registry = fresh_main[2]
+    archive = fresh_main[3].with_name("second-archive")
+    archive.mkdir()
+    lock_inode = registry.with_name(registry.name + ".adoption.lock").stat().st_ino
+    contended, retry = Event(), Event()
+    responses = []
+    original_flock = fcntl.flock
+
+    def observe_flock(fd, operation):
+        try:
+            return original_flock(fd, operation)
+        except BlockingIOError:
+            if operation == fcntl.LOCK_EX | fcntl.LOCK_NB and os.fstat(fd).st_ino == lock_inode:
+                contended.set()
+                assert retry.wait(5)
+            raise
+
+    monkeypatch.setattr(fcntl, "flock", observe_flock)
+    request = Thread(target=lambda: responses.append(client.post("/api/libraries", json={
+        "display_name": "Second Library", "archive_root": str(archive),
+    })))
+    try:
+        with adoption_access(registry):
+            request.start()
+            assert contended.wait(5)
+            assert [row["library_id"] for row in list_libraries(registry)] == ["main"]
+    finally:
+        retry.set()
+        request.join(timeout=7)
+    assert not request.is_alive()
+    assert [response.status_code for response in responses] == [201]
+    assert len(list_libraries(registry)) == 2
 
 
 def test_existing_catalogue_blocks_adoption_and_is_preserved(fresh_main):
@@ -1775,6 +1823,77 @@ def test_adoption_reads_actual_read_only_archive(inventory, monkeypatch):
 
 
 
+@pytest.mark.parametrize("phase", ["startup", "startup_finished", "storage", "orphan", "archive_change", "timeout"])
+def test_container_later_adoption_waits_for_startup_without_waiving_blockers(monkeypatch, phase):
+    from qa.release import smoke_legacy_adoption as probe
+
+    blocked = {"eligible": False, "blockers": [
+        "Schließe laufende Vorgänge oder offene Wiederherstellungen ab.",
+    ]}
+    ready = {"ready": True, "operation_health": {"writes_allowed": True, "issues": [], "reservations": []}}
+    recovery = {"ready": True, "operation_health": {
+        "writes_allowed": False,
+        "issues": [{"phase": "recovery_in_progress", "scope": "workspace"}], "reservations": [],
+    }}
+    first_status = {
+        "startup_finished": ready,
+        "storage": {**recovery, "ready": False},
+        "orphan": {"ready": True, "operation_health": {
+            **recovery["operation_health"], "reservations": [{"live": False}],
+        }},
+    }.get(phase, recovery)
+    first_check = ({"eligible": False, "blockers": ["Schließe offene Archivänderungen ab."]}
+                   if phase == "archive_change" else blocked)
+    checks = iter([first_check, {"eligible": True, "blockers": []}])
+    statuses = iter([first_status, ready])
+    waits = []
+    monkeypatch.setattr(probe.time, "sleep", waits.append)
+    if phase in {"startup", "startup_finished"}:
+        probe.wait_for_write_admission(lambda: next(statuses), eligibility=lambda: next(checks))
+        assert waits == [0.5]
+    elif phase == "timeout":
+        with pytest.raises(AssertionError, match="Storage write admission did not become ready"):
+            probe.wait_for_write_admission(lambda: recovery, eligibility=lambda: blocked)
+        assert waits == [0.5] * 90
+    else:
+        with pytest.raises(AssertionError):
+            probe.wait_for_write_admission(lambda: next(statuses), eligibility=lambda: next(checks))
+        assert not waits
+
+
+@pytest.mark.parametrize(("suffix", "expected"), [("", 409), ("?mode=library", 201)])
+def test_container_probe_waits_for_startup_before_accepting_job_response(monkeypatch, suffix, expected):
+    from io import BytesIO
+    import json
+    import urllib.error
+    import urllib.request
+    from qa.release import smoke_legacy_adoption as probe
+
+    operations = {"writes_allowed": False, "reservations": [],
+                  "issues": [{"phase": "recovery_in_progress", "scope": "workspace"}]}
+    transient = {"detail": "operation_recovery_required", "storage_state": "READY", "operations": operations}
+    result = {"code": "legacy_adoption_inactive"} if expected == 409 else {"id": "new-job"}
+    responses = iter([(409, transient), (expected, result)])
+    waits = []
+    monkeypatch.setattr(probe.time, "sleep", waits.append)
+
+    class Client:
+        def open(self, request, timeout):
+            status, payload = next(responses)
+            body = BytesIO(json.dumps(payload).encode())
+            if status == 409:
+                raise urllib.error.HTTPError(request.full_url, status, "Conflict", {}, body)
+            body.status = status
+            return body
+
+    request = urllib.request.Request("http://127.0.0.1/api/legacy-adoption/jobs" + suffix,
+                                     data=b"{}", method="POST")
+    assert json.loads(probe.open_request(Client(), request, expected=expected, recovery_status=lambda: {
+        "ready": True, "operation_health": operations,
+    })) == result
+    assert waits == [0.25]
+
+
 @pytest.mark.parametrize("path,code,expected,attempts", [
     ("/api/libraries", "legacy_adoption_busy", 201, 2),
     ("/api/setup/adoption", "legacy_adoption_busy", 200, 2),
@@ -2535,6 +2654,7 @@ def test_manual_adoption_steps_follow_smb_changes_and_require_verification(
     saved = _json(client, "PUT", job + "/draft", json={**draft, "revision": 0})
     plan = _json(client, "POST", job + "/plan", json={"revision": saved["revision"]})
     command = {"plan_id": plan["id"]}
+    monkeypatch.setattr("app.legacy_adoption_catalogue.__version__", "1.1.2")
     _json(client, "POST", job + "/documents")
     _json(client, "GET", job + "/manual-work", status=409)
     _json(client, "POST", job + "/confirm", json={**command, "method": "manual", "acknowledged": True})
@@ -2568,6 +2688,7 @@ def test_manual_adoption_steps_follow_smb_changes_and_require_verification(
 
     paths = extract("manual-setup", archive)
     [event_document] = [path for path in paths if path.endswith("/event.json")]
+    assert json.loads((archive / event_document).read_bytes())["source_app_version"] == "1.1.2"
     assert any(path.endswith("/") for path in paths)
     assert work()["steps"][0]["state"] == "done"
 
@@ -2584,6 +2705,7 @@ def test_manual_adoption_steps_follow_smb_changes_and_require_verification(
     (source / "first/one.jpg").unlink()
 
     assert main.DATABASE_INITIALIZATION_ERROR is None
+    monkeypatch.setattr("app.legacy_adoption_catalogue.__version__", "1.1.3")
     main.startup_database()
     client = TestClient(main.app, follow_redirects=False)
     assert work()["steps"][1]["state"] == "done"

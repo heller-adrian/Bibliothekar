@@ -161,3 +161,66 @@ def test_source_helper_rejects_stale_mount_for_current_device(monkeypatch):
     assert devices[0]["device_path"] == "/dev/sde1"
     assert devices[0]["mounted"] is False
     assert not any("umount" in call for call in calls)  # Foreign mounts are preserved.
+def test_source_browser_preview_needs_no_catalogue(monkeypatch, tmp_path):
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'A.JPG').write_bytes(b'image')
+    (source / 'notes.txt').write_bytes(b'notes')
+    (source / 'link.JPG').symlink_to(source / 'A.JPG')
+    (source / 'visible').mkdir()
+    (source / '.hidden').mkdir()
+    (source / 'folder-link').symlink_to(source / 'visible', target_is_directory=True)
+    monkeypatch.setattr(main, 'NAS_SOURCE_ROOT', tmp_path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Folder navigation must not read import history or the catalogue')
+    monkeypatch.setattr(main, 'list_imported_source_files', forbidden)
+    monkeypatch.setattr(main, 'database_connection', forbidden)
+    monkeypatch.setattr(main, 'quick_source_signature', forbidden)
+
+    listing = main.api_source_folders('nas', 'source')
+    assert listing['directories'] == [{'name': 'visible', 'relative_path': 'source/visible'}]
+    preview = main.api_source_folder_summary('nas', 'source', preview=True)
+    assert (preview['file_count'], preview['media_file_count'], preview['total_size_bytes']) == (2, 1, 10)
+
+
+def test_workspace_backup_picker_avoids_file_qualification(monkeypatch, tmp_path):
+    job = {'id': 'import', 'kind': 'sd_import', 'operation': 'folder_import', 'state': 'completed'}
+    monkeypatch.setattr(main, 'list_jobs', lambda: [dict(job)])
+    monkeypatch.setattr(main, 'list_backup_lifecycles', lambda *args, **kwargs: [])
+    monkeypatch.setattr(main, 'workspace_backup_root', lambda *_: tmp_path)
+    checked = []
+    def qualify(*args):
+        checked.append(args[-1])
+        return {'allowed': True}
+    monkeypatch.setattr(main, 'backup_deletion_status', qualify)
+    assert main.api_jobs(observe_workspace=False, include_backup_deletion=False)['jobs'][0]['id'] == 'import'
+    assert checked == []
+    assert main.api_jobs(observe_workspace=False)['jobs'][0]['backup_delete_allowed']
+    assert checked == ['import']
+
+
+def test_sd_import_skips_only_confirmed_fujifilm_activity_logs(tmp_path):
+    from app.folder_import import preflight_folder_import, quick_source_signature
+    from app.pipeline import source_manifest
+
+    card, workspace = tmp_path / 'card', tmp_path / 'workspace'
+    (card / 'ACTIVITY').mkdir(parents=True)
+    workspace.mkdir()
+    known = card / 'ACTIVITY' / '26091500.LOG'
+    header = b'H:"XLOG",VER:"0001",MFR:"FUJIFILM",MDL:"X-H2S"\n'
+    known.write_bytes(header)
+    kept = {'ACTIVITY/26091501.LOG', 'ACTIVITY/26091500.RAF', 'ACTIVITY/26091500.JPG',
+            'ACTIVITY/26091500.XMP', 'DCIM/ACTIVITY/26091500.LOG', 'DCIM/notes.LOG'}
+    for relative in kept:
+        item = card / relative
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_bytes(header if relative.startswith('DCIM/') else b'ordinary data')
+    assert {row['relative_path'] for row in source_manifest(card, sd_card=True)} == kept
+    assert {row['relative_path'] for row in source_manifest(card)} == kept | {'ACTIVITY/26091500.LOG'}
+    with_log = quick_source_signature(card, sd_card=True)
+    known.write_bytes(header + b'new camera activity')
+    assert quick_source_signature(card, sd_card=True) == with_log
+    size = preflight_folder_import(card, workspace, workspace, processing_buffer_percent=0,
+                                   safety_reserve_gib=0, sd_card=True)
+    assert size['source_bytes'] == sum((card / relative).stat().st_size for relative in kept)

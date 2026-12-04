@@ -145,6 +145,27 @@ def test_stable_promotes_the_same_manifest_and_advances_latest_last(stable_regis
     assert len(writes) == 3
 
 
+def test_stable_qualifies_the_patch_without_retagging_the_accepted_rc(stable_registry, monkeypatch):
+    promote, registry, writes, qualified, old = stable_registry
+    tag = "v1.1.3-rc.9"
+    accepted = "sha256:" + "5" * 64
+    patch = "patch-1.1.3-" + "1" * 40
+    for key, value in {
+        "TAG": "v1.1.3", "CANDIDATE_TAG": patch, "BASELINE_RC_TAG": tag,
+        "BASELINE_RC_DIGEST": accepted, "PREVIOUS_TAG": "v1.1.2",
+    }.items():
+        monkeypatch.setenv(key, value)
+    registry.update({patch: qualified, tag: accepted, "v1.1.2": old, "1.1.2": old})
+    promote("check")
+    promote("version")
+    promote("latest")
+    assert writes == ["1.1.3", "v1.1.3", "latest"]
+    assert registry[tag] == accepted
+    registry[tag] = qualified
+    with pytest.raises(AssertionError, match="accepted prerelease"):
+        promote("check")
+
+
 def test_storage_rename_error_path_restores_confirmed_job_prefixes() -> None:
     # Historical rename/rollback contract is preserved in the QA package.
     # Its replacement must have no filesystem or SQL mutation path at all.

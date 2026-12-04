@@ -64,19 +64,29 @@ def main(phase):
     version = version_tag.removeprefix("v")
     source = os.environ["RELEASE_SOURCE"]
     candidate = os.environ["CANDIDATE_TAG"]
+    baseline_rc = os.environ.get("BASELINE_RC_TAG")
+    baseline_rc_digest = os.environ.get("BASELINE_RC_DIGEST")
     previous = os.environ["PREVIOUS_TAG"]
     previous_digest = os.environ["PREVIOUS_DIGEST"]
     evidence = Path(os.environ["RELEASE_EVIDENCE"])
     assert phase in {"check", "version", "latest"}
     assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version_tag)
     assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", previous) and previous != version_tag
-    assert re.fullmatch(re.escape(version_tag) + r"-rc\.[0-9]+", candidate)
+    patch = f"patch-{version}-{source}"
+    if baseline_rc:
+        assert candidate == patch
+        assert re.fullmatch(re.escape(version_tag) + r"-rc\.[0-9]+", baseline_rc)
+        assert re.fullmatch(r"sha256:[0-9a-f]{64}", baseline_rc_digest or "")
+    else:
+        assert re.fullmatch(re.escape(version_tag) + r"-rc\.[0-9]+", candidate)
     assert re.fullmatch(r"[0-9a-f]{40}", source)
     assert all(re.fullmatch(r"sha256:[0-9a-f]{64}", value) for value in (digest, previous_digest))
     public = token("pull")
     actual, media_type, data = read(digest, public)
-    assert actual == digest == read(f"patch-{version}-{source}", public)[0]
+    assert actual == digest == read(patch, public)[0]
     protected_tags = (candidate, previous, previous.removeprefix("v"))
+    if baseline_rc:
+        protected_tags += (baseline_rc,)
     version_tags = (version, version_tag)
     tags = (*protected_tags, *version_tags, "latest")
 
@@ -85,6 +95,8 @@ def main(phase):
 
     current = observe()
     assert current[candidate] == digest, "The release candidate does not point to the qualified digest."
+    if baseline_rc:
+        assert current[baseline_rc] == baseline_rc_digest, "The accepted prerelease no longer matches its evidence."
     assert current[previous] == previous_digest, "The previous stable version no longer matches its evidence."
     assert current["latest"] in {previous_digest, digest}, "The stable channel advanced during release preparation."
     for tag in version_tags:

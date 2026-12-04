@@ -45,17 +45,18 @@ RUN mkdir -p \
         /workspace \
         /main-library \
         /sources/nas \
+        /sources/import \
         /sources/removable \
     && chown -R 568:568 \
+        /appdata \
         /config \
         /database \
         /logs \
         /workspace \
         /sources/nas
 
-# 0.31.0 startet absichtlich als root: nur der interne Quellen-Helper
-# benoetigt Mount-/Geraeterechte. Der Supervisor startet die eigentliche
-# Bibliothekar-Web-App explizit als UID/GID 568.
+# Keep existing privileged Custom Apps compatible with an image-only upgrade.
+# The standard Compose profile starts the entire container as UID/GID 568.
 USER 0:0
 
 EXPOSE 8080

@@ -590,7 +590,8 @@ def test_metadata_projection_partial_commit_sigkill(tmp_path):
 def new_case(tmp_path,kind,name):
     evidence=OUT/os.environ['AUDIT_LABEL']/name;evidence.mkdir(parents=True)
     case=tmp_path/'case';case.mkdir()
-    assert invoke(case,'seed',kind,evidence/'seed')['returncode']==0
+    seeded = invoke(case, 'seed', kind, evidence / 'seed')
+    assert seeded['returncode'] == 0, (evidence / 'seed' / 'process.log').read_text()[-5000:]
     data=json.loads((case/'case.json').read_text())
     snapshot(case,evidence/'before.json')
     return evidence,case,data
@@ -743,3 +744,321 @@ def test_0562_sqlite_read_counterprobe(tmp_path,round,monkeypatch):
     # original negative archive case without claiming an unproven root cause.
     monkeypatch.setenv("AUDIT_LABEL", "sqlite-counterprobe-"+str(round))
     test_ssd_recovery_blocks_changed_archive(tmp_path)
+
+
+def terminal_import(tmp_path, name):
+    evidence, case, data = new_case(tmp_path, 'import', name)
+    with closing(sqlite3.connect(case / 'kamera.sqlite3')) as connection, connection:
+        connection.execute("UPDATE jobs SET state='failed',stage='staging_retained' WHERE id='J'")
+    staging = case / 'workspace' / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    staging.mkdir(parents=True)
+    return evidence, case, data, staging
+
+
+@pytest.mark.parametrize('relative', ['workspace/SD-Kartensicherungen/.incoming/J/copy.JPG',
+                                     'logs/backups/J/move-journal.json'])
+def test_0562_discard_refusal_leaves_no_write_fence(tmp_path, relative):
+    evidence, case, _, _ = terminal_import(tmp_path, 'discard-refusal-' + Path(relative).name)
+    retained = case / relative
+    retained.parent.mkdir(parents=True, exist_ok=True)
+    retained.write_bytes(b'synthetic retained evidence')
+    history = invoke(case, 'discard_history', 'none', evidence / 'history')
+    [job] = history['result']['result']['jobs']
+    assert job['import_discard_blocked'] is True
+    assert job['import_recovery_available'] is (retained.suffix == '.json')
+    for number in (1, 2):
+        response = invoke(case, 'discard_request', 'none', evidence / f'refusal-{number}')
+        assert response['result']['result']['status_code'] == 409, response
+        assert 'import_recovery_required' in response['result']['result']['detail']
+    assert not list(case.rglob('operation-*.json'))
+    restarted = invoke(case, 'startup', 'none', evidence / 'restart')
+    assert restarted['result']['result']['operation_health']['writes_allowed'] is True
+    assert retained.read_bytes() == b'synthetic retained evidence'
+
+
+@pytest.fixture
+def discard_recovery_workspace(tmp_path, monkeypatch):
+    zfs = os.environ.get('ADOPTION_ZFS_ROOT')
+    if not zfs:
+        yield tmp_path
+        return
+    from tempfile import TemporaryDirectory
+    # Legacy private control requires a supported ACL backend. Keep the
+    # catalogue and reservation in runner scratch, but exercise staging on ZFS.
+    with TemporaryDirectory(prefix='discard-recovery-', dir=zfs) as root:
+        monkeypatch.setenv('AUDIT_DISCARD_WORKSPACE', str(Path(root) / 'workspace'))
+        yield tmp_path
+
+
+def test_0562_legacy_discard_fence_recovers_without_touching_import(discard_recovery_workspace):
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'legacy-discard-fence')
+    cancelled = invoke(case, 'cancel_during_source_manifest', 'cancel.legacy_retain', evidence / 'cancel')
+    assert cancelled['returncode'] == 0, cancelled
+    assert cancelled['result']['result']['stage'] == 'cancelled', cancelled
+    from app.import_recovery import LEGACY_CANCEL_MESSAGE
+    with closing(sqlite3.connect(case / 'kamera.sqlite3')) as conn, conn:
+        conn.execute("UPDATE jobs SET stage='staging_retained',history_hidden=0,error_message=? WHERE id='J'",
+                     (LEGACY_CANCEL_MESSAGE,))
+    workspace = Path(data['workspace'])
+    if native_root := os.environ.get('ADOPTION_ZFS_ROOT'):
+        assert workspace.is_relative_to(Path(native_root))
+    staging = workspace / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    [retained] = staging.rglob('status.json')
+    retained_digest = hash_file(retained)
+    before = snapshot(case, evidence / 'before-discard.json')
+    legacy = invoke(case, 'discard_legacy_refusal', 'none', evidence / 'legacy')
+    assert 'legacy refusal' in legacy['result']['error']
+    [pending] = list(case.rglob('operation-*.json'))
+    original_record = json.loads(pending.read_text())
+    invoke(case, 'startup', 'discard.refusal-receipt', evidence / 'recovery-kill', kill=True)
+    assert json.loads(pending.read_text()) == original_record
+    assert list(case.rglob('import-cleanup-refused-*.json'))
+    for number in (1, 2):
+        restarted = invoke(case, 'startup', 'none', evidence / f'restart-{number}')
+        assert restarted['result']['result']['operation_health']['writes_allowed'] is True, restarted
+    assert not pending.exists()
+    [receipt] = list(case.rglob('import-cleanup-refused-*.json'))
+    assert json.loads(receipt.read_text())['reservation'] == original_record
+    assert invoke(case, 'adoption_blockers', 'none', evidence / 'adoption')['result']['result'] == []
+    after = snapshot(case, evidence / 'after-discard.json')
+    checks_sql(after)
+    assert business_rows(before) == business_rows(after)
+    [before_job] = db_rows(before, 'jobs')
+    [after_job] = db_rows(after, 'jobs')
+    # Normal startup backfills the central work path for older import jobs.
+    assert before_job['working_path'] in (None, str(staging.parent.parent))
+    assert after_job == {**before_job, 'working_path': str(staging.parent.parent)}
+    assert hash_file(retained) == retained_digest
+    for name, digest in data['expected'].items():
+        assert hash_file(case / 'card' / name) == digest
+
+
+def test_0562_discard_interrupted_during_mutation_keeps_write_fence(tmp_path):
+    evidence, case, data, staging = terminal_import(tmp_path, 'partial-discard-fence')
+    invoke(case, 'discard_interrupted', 'discard.before-catalogue', evidence / 'kill', kill=True)
+    assert not staging.exists()
+    [pending] = list(case.rglob('operation-*.json'))
+    assert json.loads(pending.read_text())['ids']['function'] == 'app.main._try_discard_terminal_import_job'
+    staging.mkdir()
+    retained = staging / 'unexpected.JPG'
+    retained.write_bytes(b'late file is not proof of an earlier refusal')
+    restarted = invoke(case, 'startup', 'none', evidence / 'restart')
+    assert retained.read_bytes() == b'late file is not proof of an earlier refusal'
+    assert_preserved_write_fence(case, evidence, restarted, 'import_cleanup')
+    assert not list(case.rglob('import-cleanup-refused-*.json'))
+
+
+def test_0562_discard_empty_import_completes(tmp_path):
+    evidence, case, data, staging = terminal_import(tmp_path, 'empty-discard')
+    (staging / 'Original' / 'empty').mkdir(parents=True)
+    response = invoke(case, 'discard_request', 'none', evidence / 'removed')
+    assert response['result']['result']['deleted'] is True, response
+    assert not staging.exists()
+    assert not list(case.rglob('operation-*.json'))
+    after = snapshot(case, evidence / 'after-discard.json')
+    checks_sql(after)
+    assert not db_rows(after, 'jobs')
+    for name, digest in data['expected'].items():
+        assert hash_file(case / 'card' / name) == digest
+
+
+def test_0562_repeat_same_source_after_cancelled_metadata_registration(tmp_path):
+    evidence, case, data = new_case(tmp_path, 'import', 'repeat-after-cancel')
+    cancelled = invoke(case, 'cancel_after_import_metadata', 'none', evidence / 'cancel')
+    assert cancelled['result']['result']['stage'] == 'cancelled', cancelled
+    staging = Path(data['workspace']) / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    assert not staging.exists()
+    assert not list(case.rglob('move-journal.json'))
+    before = snapshot(case, evidence / 'before-repeat.json')
+    [prior] = db_rows(before, 'source_backups', 'registry.sqlite3')
+    assert prior['backup_id'] == 'main:J'
+
+    repeated = invoke(case, 'repeat_import', 'none', evidence / 'repeat')
+    job = repeated['result']['result']
+    assert job['state'] == 'completed' and job['duplicate_of_job_id'] == 'J', job
+    assert job['result']['organization']['file_count'] == len(data['expected'])
+    after = snapshot(case, evidence / 'after-repeat.json'); checks_sql(after)
+    backups = {row['backup_id']: row for row in db_rows(after, 'source_backups', 'registry.sqlite3')}
+    assert backups['main:J'] == prior
+    assert backups['main:J2']['source_identity'] == 'reimport:J2:' + prior['source_identity']
+    assert all(hash_file(case / 'card' / name) == digest for name, digest in data['expected'].items())
+    assert not list(case.rglob('operation-*.json'))
+
+
+@pytest.mark.parametrize('profile', ['nas-only', 'nas-with-helper', 'sd'])
+def test_0562_early_cancellation_removes_history_and_releases_adoption(discard_recovery_workspace, monkeypatch, profile):
+    monkeypatch.setenv('AUDIT_IMPORT_PROFILE', profile)
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'cancel-source-manifest-' + profile)
+    result = invoke(case, 'cancel_during_source_manifest', 'none', evidence / 'cancel')
+    assert result['returncode'] == 0, result
+    job = result['result']['result']
+    assert job['stage'] == 'cancelled' and job['error_message'] is None, job
+    staged = Path(data['workspace']) / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    assert not staged.exists()
+    restarted = invoke(case, 'startup', 'none', evidence / 'restart')
+    assert restarted['result']['result']['operation_health']['writes_allowed'] is True, restarted
+    history = invoke(case, 'discard_history', 'none', evidence / 'history')
+    assert history['result']['result']['total'] == 0
+    assert invoke(case, 'adoption_blockers', 'none', evidence / 'blockers')['result']['result'] == []
+    assert not staged.exists()
+    assert all(hash_file(case / 'card' / name) == digest for name, digest in data['expected'].items())
+    staged.mkdir()
+    (staged / 'unexpected.JPG').write_bytes(b'unowned foreign file')
+    blocked = invoke(case, 'adoption_blockers', 'none', evidence / 'foreign-blocker')
+    assert any('Ungeklärtes Import-Staging' in line for line in blocked['result']['result']), blocked
+
+
+def test_0562_late_cancellation_keeps_committed_import_completed(tmp_path):
+    evidence, case, data = new_case(tmp_path, 'import', 'late-import-cancel')
+    result = invoke(case, 'cancel_after_import_publication', 'none', evidence / 'cancel')
+    assert result['returncode'] == 0, result
+    job = result['result']['result']
+    assert job['state'] == 'completed' and job['error_message'] is None, job
+    assert job['result']['organization']['file_count'] == len(data['expected'])
+    journal = json.loads((case / 'logs' / 'backups' / 'J' / 'move-journal.json').read_text())
+    for item in journal['files']:
+        assert hash_file(Path(journal['root']) / item['destination_relative_path']) == item['sha256']
+    assert not list((case / 'logs' / 'import-cancellations').glob('J.*'))
+    assert not list(case.rglob('operation-*.json'))
+
+
+def test_0562_interrupted_publication_cancels_with_verified_rollback(discard_recovery_workspace):
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'cancel-during-publication')
+    result = invoke(case, 'cancel_during_import_publication', 'none', evidence / 'cancel')
+    assert result['returncode'] == 0, result
+    job = result['result']['result']
+    assert job['stage'] == 'cancelled' and job['error_message'] is None, job
+    staged = Path(data['workspace']) / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    journal = json.loads((evidence / 'cancel' / 'cancelled-moves.json').read_text())
+    assert not staged.exists()
+    for item in journal['files']:
+        assert not (Path(journal['root']) / item['destination_relative_path']).exists()
+    assert invoke(case, 'adoption_blockers', 'none', evidence / 'blockers')['result']['result'] == []
+    assert not list(case.rglob('operation-*.json'))
+    assert all(hash_file(case / 'card' / name) == digest for name, digest in data['expected'].items())
+
+
+@pytest.mark.parametrize('boundary', ['cancel.foreign_copy', 'cancel.missing_source'])
+def test_0562_cancellation_preserves_unproven_copies(tmp_path, boundary):
+    evidence, case, data = new_case(tmp_path, 'import', boundary)
+    outcome = invoke(case, 'cancel_after_import_metadata', boundary, evidence / 'cancel')
+    job = outcome['result']['result']
+    assert job['stage'] == 'staging_retained' and job['error_message'], job
+    staging = Path(data['workspace']) / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    assert {hash_file(p) for p in (staging / 'Original').rglob('*') if p.is_file()} == set(data['expected'].values())
+    assert not list(case.rglob('import-cancel-cleanup-*.json'))
+
+
+def test_0562_cancellation_resumes_after_partial_cleanup(discard_recovery_workspace):
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'cancel-cleanup-resume')
+    staging = Path(data['workspace']) / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    sibling = staging.parent / 'other-import' / 'unrelated.JPG'
+    sibling.parent.mkdir(parents=True)
+    sibling.write_bytes(b'other staging')
+    invoke(case, 'cancel_after_import_metadata', 'cancel.cleanup_progress', evidence / 'kill', kill=True)
+    assert staging.is_dir() and len(list(case.rglob('operation-*.json'))) == 1
+    [receipt_path] = case.rglob('import-cancel-cleanup-*.json')
+    receipt = json.loads(receipt_path.read_text())
+    assert any(not (staging / name).exists() for name in receipt['entries'])
+    restarted = invoke(case, 'startup', 'none', evidence / 'restart')
+    assert restarted['result']['result']['operation_health']['writes_allowed'] is True, restarted
+    assert not staging.exists() and not list(case.rglob('operation-*.json'))
+    assert sibling.read_bytes() == b'other staging'
+    assert all(hash_file(case / 'card' / name) == digest for name, digest in data['expected'].items())
+    assert invoke(case, 'discard_history', 'none', evidence / 'history')['result']['result']['total'] == 0
+
+
+def test_0562_cancel_terminal_record_releases_original_worker_after_restart(tmp_path):
+    evidence, case, _ = new_case(tmp_path, 'import', 'cancel-terminal-worker-restart')
+    invoke(case, 'cancel_during_source_manifest', 'cancel.terminal_record', evidence / 'kill', kill=True)
+    assert len(list(case.rglob('operation-*.json'))) == 1
+    restarted = invoke(case, 'startup', 'none', evidence / 'startup')
+    assert restarted['returncode'] == 0, restarted
+    assert restarted['result']['result']['operation_health']['writes_allowed'] is True, restarted
+    assert not list(case.rglob('operation-*.json'))
+    assert len(list(case.rglob('import-cancelled-*.json'))) == 1
+    assert invoke(case, 'discard_history', 'none', evidence / 'history')['result']['result']['total'] == 0
+
+
+@pytest.mark.parametrize('boundary', ['clean', 'cancel.fat_missing', 'cancel.foreign_staging',
+                                     'cancel.after_cleanup_unlink'])
+def test_rc9_sd_partial_copy_cancellation(discard_recovery_workspace, monkeypatch, boundary):
+    import shutil
+    from contextlib import contextmanager
+
+    @contextmanager
+    def card_mount(root):
+        if not os.environ.get('ADOPTION_ZFS_ROOT'):
+            yield
+            return
+        image = root.with_suffix('.fat')
+        image.touch()
+        with image.open('r+b') as handle:
+            handle.truncate(32 * 1024**2)
+        originals = root.rename(root.with_name('before-fat'))
+        root.mkdir()
+        subprocess.run(['mkfs.vfat', '-F', '16', str(image)], check=True)
+        opts = f'loop,nosuid,nodev,noexec,uid={os.getuid()},gid={os.getgid()}'
+        def mount(mode):
+            subprocess.run(['sudo', 'mount', '-t', 'vfat', '-o', opts + ',' + mode, str(image), str(root)], check=True)
+        mount('rw')
+        try:
+            shutil.copytree(originals, root, dirs_exist_ok=True)
+        finally:
+            subprocess.run(['sudo', 'umount', str(root)], check=True)
+        digest = hash_file(image)
+        mount('ro')
+        try:
+            mounted = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE,OPTIONS', '-T', str(root)], text=True)
+            kind, options = mounted.strip().split(maxsplit=1)
+            assert kind == 'vfat' and 'ro' in options.split(',')
+            yield
+        finally:
+            if os.path.ismount(root):
+                subprocess.run(['sudo', 'umount', str(root)], check=True)
+            assert hash_file(image) == digest
+
+    monkeypatch.setenv('AUDIT_IMPORT_PROFILE', 'sd')
+    evidence, case, data = new_case(discard_recovery_workspace, 'import', 'rc9-' + boundary)
+    card = case / 'card'
+    activity = card / 'ACTIVITY'
+    activity.mkdir()
+    (activity / '26091500.LOG').write_bytes(b'H:"XLOG",VER:"0001",MFR:"FUJIFILM",MDL:"X-H2S"\n')
+    workspace = Path(data['workspace'])
+    if os.environ.get('ADOPTION_ZFS_ROOT'):
+        assert subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '-T', str(workspace)], text=True).strip() == 'zfs'
+    stage = workspace / 'SD-Kartensicherungen' / '.incoming' / 'J'
+    restart = boundary == 'cancel.after_cleanup_unlink'
+    clean = boundary == 'clean' or restart
+    control = evidence / 'cancel'
+    with card_mount(card):
+        result = invoke(case, 'cancel_during_copy', boundary, control, kill=restart)
+        partial = json.loads((control / 'partial.json').read_text())
+        assert 0 < partial['bytes'] < partial['size']
+        assert set(partial['files']) == set(data['expected'])
+        if restart:
+            assert stage.is_dir() and len(list(case.rglob('operation-*.json'))) == 1
+            result = invoke(case, 'startup', 'none', evidence / 'restart')
+            assert result['result']['result']['operation_health']['writes_allowed'] is True, result
+        assert result['returncode'] == 0, result
+        if boundary != 'cancel.fat_missing':
+            assert all(hash_file(card / name) == digest for name, digest in data['expected'].items())
+    with closing(sqlite3.connect(data['db'])) as conn:
+        phase, result_json = conn.execute("SELECT stage,result_json FROM jobs WHERE id='J'").fetchone()
+    outcome = json.loads(result_json)['import_cancellation']
+    logs = [json.loads(line) for line in (case/'logs'/'jobs.jsonl').read_text().splitlines()]
+    assert logs[-1]['import_cancellation'] == outcome
+    assert outcome['outcome'] == ('cleaned' if clean else 'retained')
+    assert phase == ('cancelled' if clean else 'staging_retained')
+    assert stage.exists() != clean
+    history = invoke(case, 'discard_history', 'none', evidence / 'history')['result']['result']
+    if clean:
+        assert history['total'] == 0 and history['recent_cleaned_import']['id'] == 'J'
+    else:
+        expected_reason = ('No such file or directory' if boundary == 'cancel.fat_missing'
+                           else 'Unexpected or missing entry in the staging root')
+        assert expected_reason in outcome['reason']
+        assert history['jobs'][0]['result']['import_cancellation'] == outcome
+        assert (stage/'Original'/sorted(data['expected'])[0]).stat().st_size == partial['bytes']
+    if boundary == 'cancel.foreign_staging':
+        assert (stage/'foreign.JPG').read_bytes() == b'foreign'

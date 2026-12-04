@@ -1,6 +1,7 @@
 """0.45.3: Schnellansicht und Verlauf dürfen fachliche Sicherheit nicht verändern."""
 from __future__ import annotations
 
+from tests.backend.test_legacy_adoption_integration import fresh_main
 from tests.backend.release_contract import EXPECTED_RELEASE_VERSION
 
 from app import __version__, main, view_cache
@@ -99,23 +100,18 @@ def test_0452_import_visibility_is_persistent_and_only_for_completed(tmp_path, m
     assert main.api_import_history(hidden=True)["total"] == 0
 
 
-def test_0452_physical_check_once_then_fast_search(tmp_path, monkeypatch):
+def test_event_search_reads_catalogue_until_explicit_workspace_refresh(tmp_path, monkeypatch):
     path = tmp_path / "library.sqlite3"
     path.write_bytes(b"test")
     calls = []
     monkeypatch.setattr(main, "current_database_file", lambda: path)
-    monkeypatch.setattr(main, "current_workspace_root", lambda: tmp_path)
-    monkeypatch.setattr(main, "current_archive_root", lambda: tmp_path)
-    monkeypatch.setattr(main, "refresh_live_event_inventories", lambda *args: calls.append("scan"))
-    monkeypatch.setattr(main, "reconcile_global_central_stock_state", lambda **kwargs: calls.append("stock"))
-    monkeypatch.setattr(main, "detect_all_event_structure_changes", lambda *args: calls.append("change"))
+    monkeypatch.setattr(main, "api_refresh_workspace_state", lambda: calls.append("refresh"))
     monkeypatch.setattr(main, "search_events", lambda *args, **kwargs: {"events": [], "q": kwargs["query"]})
+    assert main.api_search_events(q="Test")["q"] == "Test"
     assert main.api_search_events(q="Test", physical_refresh=False)["q"] == "Test"
-    assert calls == ["scan", "stock", "change"]
-    assert main.api_search_events(q="Test", physical_refresh=False)["q"] == "Test"
-    assert calls == ["scan", "stock", "change"]
+    assert calls == []
     main.api_search_events(q="Test", physical_refresh=True)
-    assert calls == ["scan", "stock", "change", "scan", "stock", "change"]
+    assert calls == ["refresh"]
 
 
 def test_0452_history_ui_is_compact_and_paginated():
@@ -199,3 +195,59 @@ def test_0452_import_history_excludes_internal_metadata_jobs(tmp_path, monkeypat
     result = main.api_import_history(limit=10)
     assert result["total"] == 1
     assert [job["id"] for job in result["jobs"]] == ["VISIBLE"]
+
+
+def test_failed_import_is_discarded_from_both_history_views(fresh_main):
+    from app.storage_config import storage_paths
+    from tests.backend.test_legacy_adoption_integration import _json, _onboard
+
+    workspace, database, _, _ = fresh_main
+    with _onboard(fresh_main) as client:
+        _json(client, "POST", "/api/setup/adoption", json={"decision": "skipped"})
+        main.ADOPTION_STARTUP_THREAD.join(timeout=10)
+        assert not main.ADOPTION_STARTUP_THREAD.is_alive()
+        staging = storage_paths(workspace)["backup_root"] / ".incoming"
+        retained = {
+            staging / "stopped" / "protocol" / "status.json": b'{"state":"running"}',
+            staging / "failed" / "Original" / "copy.JPG": b"staged work",
+            staging / "failed" / "move-journal.json": b'{"format":1}',
+        }
+        for path, content in retained.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+
+        with database_connection(database) as conn:
+            conn.executemany(
+                "INSERT INTO jobs(id,kind,trigger_type,state,stage,operation,created_at,updated_at,history_hidden) "
+                "VALUES (?, 'sd_import','manual',?, ?, ?, '2026-10-08','2026-10-08', ?)",
+                [("failed", "failed", "failed", "folder_import", 0),
+                 ("stopped", "interrupted", "interrupted_after_restart", "folder_import", 0),
+                 ("busy", "copying", "source_manifest", "folder_import", 0),
+                 ("done", "completed", "organized_verified", "folder_import", 1),
+                 ("other", "failed", "failed", "trash_import", 0)],
+            )
+            before = {job["id"]: dict(job) for job in conn.execute("SELECT * FROM jobs")}
+
+        initial = _json(client, "GET", "/api/import-history")
+        assert {job["id"] for job in initial["jobs"]} == {"failed", "stopped", "busy"}
+        for job in ("failed", "stopped", "failed"):
+            assert _json(client, "DELETE", "/api/import-history/" + job) == {
+                "job_id": job, "removed_from_history": True,
+            }
+        for job in ("busy", "done", "other"):
+            _json(client, "DELETE", "/api/import-history/" + job, status=409)
+        _json(client, "DELETE", "/api/import-history/missing", status=404)
+        _json(client, "POST", "/api/import-history/failed/visibility", json={"hidden": False}, status=409)
+
+        visible = _json(client, "GET", "/api/import-history?limit=1")
+        assert visible["total"] == 1 and not visible["has_more"]
+        assert [job["id"] for job in visible["jobs"]] == ["busy"]
+        hidden = _json(client, "GET", "/api/import-history?hidden=true")
+        assert [job["id"] for job in hidden["jobs"]] == ["done"]
+        assert _json(client, "GET", "/api/import-history?hidden=true&count_only=true")["total"] == 1
+
+        with database_connection(database) as conn:
+            after = {job["id"]: dict(job) for job in conn.execute("SELECT * FROM jobs")}
+        assert after == {job: {**row, "history_hidden": 1} if job in {"failed", "stopped"} else row
+                         for job, row in before.items()}
+        assert {path: path.read_bytes() for path in retained} == retained

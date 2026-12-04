@@ -147,7 +147,7 @@ def run(database, registry, job, *, source_root, origins, signature, stop=lambda
         progress('source_manifest',round(500*current/max(1,total)),source_message)
     revalidate=lambda:None
     if folder:entries,revalidate=folder_manifest(source,check,source_progress)
-    else:entries=source_manifest(source,cancellation_callback=check,bytes_progress_callback=source_progress)
+    else:entries=source_manifest(source,cancellation_callback=check,bytes_progress_callback=source_progress,sd_card=True)
     # Same media classification as the normal importer; do not drop XMP/RAW families.
     from app.folder_import import MEDIA_TYPES
     entries=[item for item in entries if item['media_type'] in MEDIA_TYPES]
@@ -155,8 +155,8 @@ def run(database, registry, job, *, source_root, origins, signature, stop=lambda
     wanted={item['sha256'] for item in entries}
     with database_connection(database) as connection:
         import_epoch=_import_epoch(connection)
-    origin_rows=catalog_origins(database,registry) if folder else origins(database)
-    relevant=[row for row in origin_rows if row['sha256'] in wanted]
+    relevant = (catalog_origins(database, registry, checksums=wanted) if folder else
+                [row for row in origins(database) if row['sha256'] in wanted])
     progress('verifying_backups',500,'Vorhandene Sicherungskopien werden vollständig geprüft.',True)
     def archive_progress(amount):
         check();copied[0]+=amount
@@ -191,7 +191,7 @@ def run(database, registry, job, *, source_root, origins, signature, stop=lambda
                 "AND source_device_id=? ORDER BY created_at DESC LIMIT 1",(job['source_device_id'],)).fetchone()
             _insert(connection,ident=child,operation='folder_import',source=source,
                     device=job['source_device_id'],working=job['working_path'],label=job['source_volume_label'],
-                    now=now,prior=prior['id'] if prior else (origin_rows[0]['job_id'] if origin_rows else None),signature=fresh_signature,
+                    now=now,prior=prior['id'] if prior else (relevant[0]['job_id'] if relevant else None),signature=fresh_signature,
                     result={'verified_folder_check':True} if folder else None,
                     trigger='usb_key' if bound.get('source_mode')=='drive' else 'manual' if folder else 'approved_sd')
             result['import_job_id']=child
@@ -202,7 +202,7 @@ def run(database, registry, job, *, source_root, origins, signature, stop=lambda
     return result
 
 
-def catalog_origins(database, registry, *, exclude_job_id=None):
+def catalog_origins(database, registry, *, exclude_job_id=None, checksums=None):
     """All registered catalogues, never create a missing catalogue while reading."""
     from app.library_registry import list_libraries
     from app.database import list_imported_media_origins
@@ -210,7 +210,7 @@ def catalog_origins(database, registry, *, exclude_job_id=None):
     rows=[]
     for path in sorted(paths):
         if not path.is_file() or path.is_symlink():raise PipelineError('Registrierter Katalog fehlt oder ist nicht eindeutig.')
-        rows.extend(list_imported_media_origins(path,exclude_job_id=exclude_job_id))
+        rows.extend(list_imported_media_origins(path, exclude_job_id=exclude_job_id, checksums=checksums))
     return rows
 
 

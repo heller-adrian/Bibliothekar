@@ -10,7 +10,7 @@ case=Path(sys.argv[1]);mode=sys.argv[2];point=sys.argv[3];evidence=Path(sys.argv
 data=json.loads((case/'sd-case.json').read_text());db=Path(data['database'])
 context=resolve_library_context(case/'registry.sqlite3','main')
 main.DATABASE_FILE=db;main.REGISTRY_DATABASE_FILE=case/'registry.sqlite3';main.WORKSPACE_PATH=context.workspace_root
-main.MAIN_LIBRARY_CONTEXT=context;main.LOG_PATH=case/'logs';main.REMOVABLE_ROOT=case/'removable';main.IMPORT_ROOT=case/'removable'
+main.MAIN_LIBRARY_CONTEXT=context;main.LOG_PATH=case/'logs';main.REMOVABLE_ROOT=case/'removable';main.IMPORT_ROOT=case/'saved'
 main.CONFIG_PATH=case/'settings.json';main.WORKER_STOP.clear()
 sr.read_only=lambda path:True  # Explicit synthetic mount model, no real mounts.
 
@@ -31,7 +31,7 @@ def pause():
     while True:time.sleep(.05)
 if mode=='enqueue':
     with __import__('app.root_operations',fromlist=['admission']).admission(context):
-        job=sr.enqueue(db,source=case/'removable/CARD',source_root=case/'removable',device='CARD',
+        job=sr.enqueue(db,source=case/'saved/CARD',source_root=case/'saved',device=None,
             working=Path(data['working']),label='Synthetic folder',request_id=str(__import__('uuid').uuid4()),source_root_key='saved',source_mode='folder')
     print(json.dumps({'id':job['id']}));raise SystemExit(0)
 if mode=='restart':

@@ -348,18 +348,17 @@ def test_0300_owned_family_is_not_released_by_event_cancellation(tmp_path):
 def test_0300_worker_and_ui_are_library_foundation_aware():
     repo_root = Path(__file__).resolve().parents[2]
     main_source = (repo_root / "app" / "main.py").read_text()
-    ui_source = (repo_root / "app" / "ui_shell.py").read_text()
     compose = (repo_root / "compose.example.yaml").read_text()
 
     from app import main
+    from app.ui_shell import _shell_markup
     assert main.DEPLOYMENT_VERSION == EXPECTED_RELEASE_VERSION
     assert "DEPLOYMENT_VERSION = __version__" in main_source
     assert "list_active_library_contexts(" in main_source
     assert "context.database_path" in main_source
     assert "library_context=context" in main_source
     assert '"/api/libraries/current"' in main_source
-    assert "deployment_version" in ui_source
-    assert f'Version <span data-bk-version>{EXPECTED_RELEASE_VERSION}</span>' in ui_source
+    assert f'Version <span data-bk-version>{main.DEPLOYMENT_VERSION}</span>' in _shell_markup("import", None)
     assert f'ghcr.io/heller-adrian/bibliothekar:{EXPECTED_STABLE_VERSION}' in compose
     assert "KAMERA_APPDATA: /appdata" in compose
     from app import appdata
@@ -810,7 +809,7 @@ def test_0300_worker_skips_broken_queue_and_uses_next_library(
     healthy.database_path.touch()
 
     seen = []
-    def fake_claim(database_path):
+    def fake_claim(database_path, *, disabled_removable_root=None):
         seen.append(database_path)
         return {"id": "job-healthy"}
 

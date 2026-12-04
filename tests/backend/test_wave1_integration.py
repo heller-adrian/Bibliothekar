@@ -30,6 +30,7 @@ def test_registered_import_preserves_both_security_contracts(tmp_path,monkeypatc
     ctx=resolve_library_context(reg,'main')
     with ro.reserve(ws,library_id='main',database=db,paths=[work,archive,*storage_paths(ws).values()],kind='startup'):pass
     for k,v in {'WORKSPACE_PATH':ws,'DATABASE_FILE':db,'REGISTRY_DATABASE_FILE':reg,'CONFIG_PATH':config,'LOG_PATH':case/'logs','MAIN_LIBRARY_CONTEXT':ctx}.items():monkeypatch.setattr(main,k,v)
+    monkeypatch.setattr(main, 'SOURCE_HELPER_ENABLED', True)
     source=card/'20261001_120001_Synthetic.JPG';Image.new('RGB',(16,16),(31,61,91)).save(source);digest=hashlib.sha256(source.read_bytes()).hexdigest()
     create_job(db,job_id='WAVE1',kind='sd_import',trigger_type='approved_sd',operation='folder_import',source_path=str(card))
     native=pub._native_rename;observed={}

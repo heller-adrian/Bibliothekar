@@ -26,11 +26,12 @@ def test_b05_permission_error_is_not_empty_inventory(tmp_path, monkeypatch):
     from fastapi import HTTPException
     root = tmp_path / 'nas'; root.mkdir()
     monkeypatch.setattr(main, '_safe_root', lambda key: root)
-    original = Path.iterdir
+    import os
+    original = os.scandir
     def denied(path):
         if path == root: raise PermissionError('synthetic ACL denial')
         return original(path)
-    monkeypatch.setattr(Path, 'iterdir', denied)
+    monkeypatch.setattr(os, 'scandir', denied)
     with pytest.raises(HTTPException) as error:
         main.api_source_folders('nas', '.')
     assert error.value.status_code == 403

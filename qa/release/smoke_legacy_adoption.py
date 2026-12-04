@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from uuid import uuid4
 from zipfile import ZipFile
 
 
@@ -31,8 +32,29 @@ def startup_recovery_only(health):
     )
 
 
+def wait_for_write_admission(read_status, *, eligibility=None):
+    for _ in range(90):
+        # Read eligibility first so a newly started recovery is visible in the
+        # following status snapshot.
+        check = eligibility() if eligibility is not None else None
+        status = read_status()
+        operations = status["operation_health"]
+        assert status["ready"] is True and not status.get("startup_error"), status
+        assert startup_recovery_only(operations), status
+        if check is not None and not check["eligible"]:
+            assert check["blockers"] == [
+                "Schließe laufende Vorgänge oder offene Wiederherstellungen ab.",
+            ], check
+        elif (operations["writes_allowed"] and not operations["issues"]
+              and (check is None or not operations["reservations"])):
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"Storage write admission did not become ready: {status}; eligibility: {check}")
+
+
 def open_request(client, request, *, expected, recovery_status=None):
-    # These POSTs acquire the exclusive adoption lock before calling the endpoint.
+    # The server rejects these POSTs before executing the endpoint if its
+    # adoption lock or startup write fence is active.
     path = urllib.parse.urlsplit(request.full_url).path
     retry_busy = request.method == "POST" and (
         path in {"/api/libraries", "/api/setup/preferences/continue", "/api/setup/adoption",
@@ -54,8 +76,6 @@ def open_request(client, request, *, expected, recovery_status=None):
                 detail = {}
             transient = (error.code == 409 and isinstance(detail, dict)
                          and detail.get("code") == "legacy_adoption_busy")
-            if error.code == expected and not (retry_busy and transient):
-                return content.encode("utf-8")
             recovery = False
             if recovery_status and error.code == 409 and isinstance(detail, dict):
                 message = detail.get("detail")
@@ -68,7 +88,10 @@ def open_request(client, request, *, expected, recovery_status=None):
                 elif isinstance(message, str):
                     recovery = (message.startswith("operation_recovery_required:")
                                 and "'phase': 'recovery_in_progress', 'scope': 'workspace'" in message)
-            if not ((retry_busy and transient) or recovery) or attempt == attempts - 1:
+            retry = (retry_busy and transient) or recovery
+            if error.code == expected and not retry:
+                return content.encode("utf-8")
+            if not retry or attempt == attempts - 1:
                 raise AssertionError(
                     f"{request.method} {request.full_url}: HTTP {error.code}: {content}"
                 ) from error
@@ -76,7 +99,7 @@ def open_request(client, request, *, expected, recovery_status=None):
                 status = recovery_status()
                 assert (status["ready"] is True and not status.get("startup_error")
                         and startup_recovery_only(status["operation_health"])), status
-                print("Repeated finalization is waiting for startup write admission.", flush=True)
+                print(f"{request.method} {request.selector} is waiting for startup write admission.", flush=True)
             else:
                 print(f"{request.method} {request.selector} is waiting for the adoption lock.", flush=True)
             time.sleep(0.25)
@@ -91,7 +114,7 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
     cookies = http.cookiejar.CookieJar()
     client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cookies))
 
-    def request(path, *, method="GET", payload=None, expected=200, repeat_finalize=False):
+    def request(path, *, method="GET", payload=None, expected=200, wait_for_startup=False):
         headers = {"Origin": base}
         if method != "GET":
             csrf = next((cookie.value for cookie in cookies if cookie.name == "bibliothekar_csrf"), "")
@@ -100,16 +123,68 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         return open_request(
             client, urllib.request.Request(base + path, body, headers, method=method),
             expected=expected,
-            recovery_status=(lambda: api("/api/settings/storage-health")) if repeat_finalize else None,
+            recovery_status=read_storage_status if wait_for_startup else None,
         )
 
     def api(path, **kwargs):
         return json.loads(request(path, **kwargs))
 
-    def wait_ready():
+    def read_storage_status():
+        return api("/api/settings/storage-health")
+
+    def wait_import_job(path):
+        for _ in range(240):
+            job = api(path)
+            if job["state"] == "completed":
+                return job
+            assert job["state"] not in {"failed", "interrupted"}, job
+            time.sleep(.5)
+        raise AssertionError(f"Unfinished import: {path}")
+
+    def import_source(root, folder, *, duplicate=False):
+        result = api("/api/jobs/folder-import", method="POST", expected=202, payload={
+            "source_root_key": root, "source_relative_path": folder, "source_mode": "folder",
+            "request_id": str(uuid4()),
+        }, wait_for_startup=True)
+        check = wait_import_job("/api/sd-rechecks/" + result["task_id"])
+        import_id = check["result"].get("import_job_id")
+        if duplicate:
+            assert not import_id, check
+            return None
+        assert import_id, check
+        imported = wait_import_job("/api/jobs/" + import_id)
+        assert imported["result"]["organization"]["file_count"] >= 1, imported
+        return imported
+
+    inventory = "/api/settings/archive-inventory"
+
+    def await_inventory(identifier, *, terminal):
+        for _ in range(180):
+            state = api(inventory)
+            assert state["id"] == identifier, state
+            if state["status"] == terminal:
+                return state
+            assert state["status"] in {"queued", "running", "interrupted", "cancelling"}, state
+            time.sleep(0.5)
+        raise AssertionError(f"Archive inventory did not reach {terminal}")
+
+    def start_inventory():
+        return api(inventory, method="POST", expected=202, wait_for_startup=True)["id"]
+
+    def wait_for_hashing(identifier):
+        for _ in range(200):
+            state = api(inventory)
+            assert state["id"] == identifier, state
+            if state["status"] == "running" and state["phase"] == "hashing":
+                return state
+            assert state["status"] in {"queued", "running"}, state
+            time.sleep(0.05)
+        raise AssertionError("Archive inventory never reached hashing")
+
+    def wait_ready(expected=200):
         for attempt in range(90):
             try:
-                request("/healthz")
+                request("/healthz", expected=expected)
                 break
             except OSError:
                 if attempt == 89:
@@ -119,9 +194,30 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
     def login():
         api("/auth/login", method="POST", payload={"password": os.environ["ADOPTION_SMOKE_PASSWORD"]})
 
-    wait_ready()
+    wait_ready(expected=503 if method == "restore-appdata" else 200)
     login()
-    assert api("/api/health")["version"] == os.environ["ADOPTION_SMOKE_VERSION"]
+    if method != "restore-appdata":
+        assert api("/api/health")["version"] == os.environ["ADOPTION_SMOKE_VERSION"]
+
+    if method == "restore-appdata":
+        status = api("/api/settings/storage-health")
+        roots = sorted(f"/appdata/{name}" for name in ("config", "database", "logs"))
+        assert sorted((issue['path'], issue['code']) for issue in status['issues']) == [
+            (path, 'identity_changed') for path in roots], status
+        assert b'id="storage-appdata-restore"' in request("/")
+        endpoint = "/api/settings/appdata-restore"
+        plan = api(endpoint)
+        assert plan['paths'] == roots and plan['libraries'] == ['main']
+        api(endpoint, method="POST", payload={"token": plan['token']}, expected=409)
+        response = api(endpoint, method="POST", payload={"token": plan['token'], "confirmation": "RESTORE MATCHING APPDATA"})
+        assert response['restored'], response
+        wait_for_write_admission(read_storage_status)
+        assert request("/healthz")
+        assert api("/api/health")["version"] == os.environ["ADOPTION_SMOKE_VERSION"]
+        assert [event["status"] for event in api("/api/events/search")["events"]] == ["archived"]
+        assert b'legacy-adoption/history?library=main&amp;job=' in request("/legacy-adoption/history?library=main")
+        return
+
     if method == "resume-112-rc1":
         recorded = json.loads(Path(os.environ["ADOPTION_SMOKE_HANDOFF"]).read_text())
         job, command = recorded["job"], recorded["plan"]
@@ -137,15 +233,110 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             target = archive / move["target_path"]
             assert hashlib.sha256(target.read_bytes()).hexdigest() == move["sha256"]
             assert not (source / "first" / move["relative_path"]).exists()
-        assert api(job + "/finalize", method="POST", payload=command)["state"] == "completed"
+        finalized = api(job + "/finalize", method="POST", payload=command)
+        assert finalized["state"] == "completed", finalized
         assert b'id="bk-settings-dialog"' in request("/workspace")
         print("Prepared RC1 script resumed and registered after upgrade on native ZFS.")
         return
-    if method == "upgrade":
+    if method in {"upgrade", "upgrade-removable"}:
         assert b'id="bk-settings-dialog"' in request("/workspace")
         assert b'legacy-adoption/history?library=main&amp;job=' in request("/legacy-adoption/history?library=main")
         catalogue = api("/api/events/search")
         assert [event["status"] for event in catalogue["events"]] == ["archived"]
+        if method == "upgrade-removable":
+            assert api("/api/capabilities")["source_helper_enabled"]
+            assert b'id="bk-source-picker"' in request("/")
+            runtime = api("/api/health")["runtime"]
+            assert (runtime["uid"], runtime["gid"]) == (568, 568)
+        return
+    if method in {"profile-enabled", "profile-disabled"}:
+        enabled = method == "profile-enabled"
+        assert api("/api/capabilities")["source_helper_enabled"] is enabled
+        assert (b'id="bk-source-picker"' in request("/")) is enabled
+        assert len(api("/api/libraries")["libraries"]) == 2
+        assert api("/api/import-history")["total"] == (2 if enabled else 3)
+        if enabled:
+            imported = import_source("nas", "mixed")
+            assert imported["result"]["source"]["duplicate_file_count"] == 2, imported
+            assert imported["result"]["organization"]["file_count"] == 2, imported
+            assert api("/api/import-history")["total"] == 3
+            print("NAS folder import with the helper enabled skipped verified duplicates and imported new media on native ZFS.")
+        else:
+            api("/api/source-devices", expected=409)
+            subprocess.run(["docker", "exec", container, "python", "-c",
+                            "import socket; assert socket.socket().connect_ex(('127.0.0.1', 8090)) != 0"],
+                           check=True)
+        return
+    if method in {"archive-inventory-rc3-baseline", "archive-inventory-rc3-upgrade"}:
+        [backup] = archive.glob(".bibliothekar-adoption-*/original-xmp-*.xmp")
+        wait_for_write_admission(read_storage_status)
+        previous = api(inventory)
+        scan = await_inventory(start_inventory(), terminal="completed")
+        notices = api("/api/external-change-notices/state")["required"]
+        recorded = [item for item in notices if item["notice_key"] == "archive_inventory_scan:unassigned"]
+        if method == "archive-inventory-rc3-baseline":
+            assert scan["result"]["unassigned"] == 1, scan
+            [notice] = recorded
+            assert notice["details"]["examples"] == [{"path": str(backup.relative_to(archive)), "kind": "unassigned"}]
+        else:
+            assert previous["result"]["unassigned"] == 1, previous
+            assert scan["technical_backups"] == 1 and not any(scan["result"].values()), scan
+            assert not recorded, recorded
+            print("Upgrade resolved the RC3 XMP inventory notice without changing the archive.")
+        return
+    if method == "archive-inventory":
+        summary = api("/api/archive/summary")
+        assert summary["released_count"] == 1, summary
+        assert api(inventory)["status"] == "idle"
+        assert b'id="bk-archive-scan-start"' in request("/transfer")
+        assert b'id="bk-archive-scan-cancel"' in request("/transfer")
+        assert api(inventory)["status"] == "idle"
+
+        [original] = [path for path in archive.rglob("*") if path.suffix.casefold() == ".raf"]
+        old = original.read_bytes()
+        changed = bytes([old[0] ^ 1]) + old[1:]
+        original.write_bytes(changed)
+        outside = archive / "unassigned.bin"
+        with outside.open("wb") as fixture:
+            # Sparse on the synthetic dataset. Give the test time to interrupt
+            # a real SHA-256 read without requiring gigabytes of disk space.
+            fixture.truncate(2 << 30)
+        stamp = outside.stat()
+
+        wait_for_write_admission(read_storage_status)
+        job_id = start_inventory()
+        assert start_inventory() == job_id
+        before = wait_for_hashing(job_id)
+        assert before["total"] >= 3
+        subprocess.run(["docker", "kill", container], check=True)
+        subprocess.run(["docker", "start", container], check=True)
+        base = address()
+        wait_ready()
+        login()
+
+        result = await_inventory(job_id, terminal="completed")
+        assert result["attempt"] > before["attempt"], result
+        assert result["checked"] == result["total"] and result["percent"] == 100
+        assert result["result"]["changed"] == result["result"]["unassigned"] == 1, result
+        assert api("/api/archive/summary")["candidates"][0]["verification_invalidated"]
+        after = outside.stat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (stamp.st_ino, stamp.st_size, stamp.st_mtime_ns)
+        assert original.read_bytes() == changed
+        assert api("/api/events/search")["events"][0]["status"] == "archived"
+        print("Archive inventory resumed after container termination and reported changes on native ZFS.")
+        to_cancel = start_inventory()
+        wait_for_hashing(to_cancel)
+        pending = api(f"{inventory}/{to_cancel}/cancel", method="POST")
+        assert pending["status"] in {"cancelling", "cancelled"}, pending
+        cancelled = await_inventory(to_cancel, terminal="cancelled")
+        assert cancelled["last_success_at"] == result["last_success_at"]
+        assert cancelled["result"] == result["result"]
+        assert api("/api/archive/summary")["candidates"][0]["verification_invalidated"]
+        outside.unlink()
+        original.write_bytes(old)
+        rescanned = await_inventory(start_inventory(), terminal="completed")
+        assert not any(rescanned["result"].values()), rescanned
+        print("Archive inventory cancelled during hashing and restarted without publishing partial findings on native ZFS.")
         return
     if method == "upgrade-100":
         [library] = api("/api/libraries")["libraries"]
@@ -176,12 +367,41 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         assert isinstance(api("/api/settings/event-folder-layout"), dict)
         assert api("/api/setup/preferences/continue", method="POST") == {"next": "/setup/adoption"}
     assert "Hast du eine bestehende Fotosammlung?".encode() in request("/workspace")
-    if method == "skip":
+    if method in {"skip", "catalog"}:
         assert api("/api/setup/adoption", method="POST", payload={"decision": "skipped"}) == {"next": "/"}
         assert b'id="bk-settings-dialog"' in request("/")
         assert api("/api/legacy-adoption/jobs", method="POST", expected=409, payload={"root": "nas"})[
             "code"
         ] == "legacy_adoption_inactive"
+        if method == "catalog":
+            health = api("/api/health")
+            assert (health["runtime"]["uid"], health["runtime"]["gid"]) == (568, 568)
+            assert not api("/api/capabilities")["source_helper_enabled"]
+            assert b'id="bk-source-picker"' not in request("/")
+            assert b'id="folder-import-button"' in request("/")
+            assert not api("/api/source-devices", expected=409).get("devices")
+            api("/api/source-devices/mount", method="POST", payload={}, expected=409)
+            api("/api/source-devices/unmount", method="POST", payload={}, expected=409)
+            wait_for_write_admission(read_storage_status)
+            second = api("/api/libraries", method="POST", expected=201, payload={
+                "display_name": "Second smoke library", "archive_root": "/second-library",
+            })["library"]
+            assert second["library_id"] != "main"
+
+            import_source("nas", "first")
+            import_source("nas", "first", duplicate=True)
+            subprocess.run(["docker", "restart", container], check=True)
+            base = address()
+            wait_ready()
+            login()
+            wait_for_write_admission(read_storage_status)
+            assert len(api("/api/libraries")["libraries"]) == 2
+            import_source("nas", "first", duplicate=True)
+            import_source("saved", "backup")
+            assert api("/api/import-history")["total"] == 2
+            assert b'id="bk-settings-dialog"' in request("/workspace")
+            print("Catalog profile verified NAS and saved-folder imports, duplicates and restart on native ZFS.")
+            return
         print("Explicit skip released normal access.")
         return
     assert api("/api/setup/adoption", method="POST", payload={"decision": "adopting"}) == {"next": "/legacy-adoption"}
@@ -237,7 +457,8 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         duplicate_files = 2 if existing_event else 0
         assert len(originals) == 2 + duplicate_files
         route = "/api/legacy-adoption/jobs" + ("?mode=library" if existing_event else "")
-        job_id = api(route, method="POST", expected=201, payload={"root": "nas", "relative": relative})["id"]
+        job_id = api(route, method="POST", expected=201, payload={"root": "nas", "relative": relative},
+                     wait_for_startup=existing_event is not None)["id"]
         job = "/api/legacy-adoption/jobs/" + job_id
         api(job + "/scan", method="POST", expected=202)
         for attempt in range(60):
@@ -375,12 +596,13 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             return event, moves
         assert api(job + "/finalize", method="POST", payload=command)["state"] == "completed"
         assert api(job + "/finalize", method="POST", payload=command,
-                   repeat_finalize=True)["state"] == "completed"
+                   wait_for_startup=True)["state"] == "completed"
         assert b'id="bk-settings-dialog"' in request("/workspace")
         receipt = request(f"/legacy-adoption/history?library=main&job={job_id}")
         assert b"Bestands" in receipt and b"SHA-256" in receipt
         assert f"&amp;event={event['id']}".encode() in receipt
-        assert api("/api/legacy-adoption/jobs", method="POST", expected=409, payload={"root": "nas"})[
+        assert api("/api/legacy-adoption/jobs", method="POST", expected=409, payload={"root": "nas"},
+                   wait_for_startup=True)[
             "code"
         ] == "legacy_adoption_inactive"
         return event, moves
@@ -392,6 +614,24 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
         adopt("script", "first")
         return
     event, moves = adopt(method, "first")
+    if current_contract and method == "script" and os.environ.get("ADOPTION_SMOKE_XMP") == "1":
+        subprocess.run(["docker", "restart", container], check=True)
+        base = address()
+        wait_ready()
+        login()
+        wait_for_write_admission(read_storage_status)
+        [original] = archive.glob(".bibliothekar-adoption-*/original-xmp-*.xmp")
+        digest = hashlib.sha256(original.read_bytes()).hexdigest()
+        assert digest in {move["sha256"] for move in moves}
+        extra = original.parent / "unexpected.xmp"
+        subprocess.run(["sudo", "-n", "install", "-m", "0644", str(original), str(extra)], check=True)
+        first_scan = await_inventory(start_inventory(), terminal="completed")
+        assert first_scan["technical_backups"] == first_scan["result"]["unassigned"] == 1, first_scan
+        subprocess.run(["sudo", "-n", "rm", "--", str(extra)], check=True)
+        next_scan = await_inventory(start_inventory(), terminal="completed")
+        assert next_scan["technical_backups"] == 1 and not next_scan["result"]["unassigned"], next_scan
+        assert hashlib.sha256(original.read_bytes()).hexdigest() == digest
+        print("Archive inventory verified original XMP backups and still detected unknown files on native ZFS.")
     if method == "manual":
         previous = {item["target_path"]: item["sha256"] for item in moves}
         documents = {path: path.read_bytes() for path in archive.rglob("event.json")}
@@ -408,7 +648,8 @@ def smoke(container: str, source: Path, archive: Path, appdata: Path, method: st
             name = "duplicate" + Path(item["target"]).suffix
             duplicates[name] = (archive / item["target_path"]).read_bytes()
             (later / name).write_bytes(duplicates[name])
-        assert api("/api/legacy-adoption/eligibility")["eligible"]
+        wait_for_write_admission(read_storage_status,
+                                 eligibility=lambda: api("/api/legacy-adoption/eligibility"))
         adopt("script", "later", existing_event=event)
         assert {path.name: path.read_bytes() for path in later.iterdir()} == duplicates
         assert all(hashlib.sha256((archive / path).read_bytes()).hexdigest() == digest

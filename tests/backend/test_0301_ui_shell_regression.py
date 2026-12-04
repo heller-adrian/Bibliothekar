@@ -20,17 +20,14 @@ def test_0301_shell_css_matches_frozen_0287_design():
     assert _fnv1a32(ui_shell.BIBLIOTHEKAR_CSS) == "d024e005"
 
 
-def test_0301_shell_javascript_version_block_is_real_javascript():
-    malformed = (
-        'document.querySelectorAll("[data-bk-version]").forEach(node => {\\n'
+@pytest.mark.parametrize("area", ["import", "workspace", "archive"])
+def test_0301_shell_displays_version_without_health_request(area):
+    page = ui_shell.apply_shell(
+        "<!doctype html><html><head></head><body><main></main></body></html>",
+        active_area=area,
     )
-    assert malformed not in ui_shell.BIBLIOTHEKAR_JS
-
-    expected = """document.querySelectorAll("[data-bk-version]").forEach(node => {
-      const deployment = data.deployment_version || data.version || "";
-      node.textContent = deployment;
-    });"""
-    assert expected in ui_shell.BIBLIOTHEKAR_JS
+    assert page.count(f'<span data-bk-version>{main.DEPLOYMENT_VERSION}</span>') == 1
+    assert "/api/health" not in page
 
 
 def test_0301_complete_shell_javascript_has_valid_syntax(tmp_path):
@@ -56,7 +53,6 @@ def test_0301_critical_shell_initializers_are_present():
     assert 'menuButton?.addEventListener("click"' in script
     assert "async function refreshTasks()" in script
     assert 'fetch("/api/tasks", {cache:"no-store", headers:{"X-Bibliothekar-Library":bkLibraryId}})' in script
-    assert 'fetch("/api/health", {cache: "no-store"})' in script
 
 
 def test_0301_task_backend_contract_is_unchanged():

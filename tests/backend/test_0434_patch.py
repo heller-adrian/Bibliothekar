@@ -26,7 +26,7 @@ def test_0434_backend_has_terminal_import_discard_route_and_cleanup():
     assert 'def _discard_terminal_import_job(job_id: str)' in source
     assert 'state not in {"failed", "interrupted"}' in source
     assert 'central_root / ".incoming" / job_id' in source
-    assert "sha256_file(candidate) != expected_sha" in source
+    assert "if discard_blocker(DATABASE_FILE, staging, protocol, job_id):" in source
     assert "_remove_cancelled_import_job(job_id)" in source
     assert '"/api/jobs/{job_id}/discard"' in source
     assert "def api_discard_terminal_import(job_id: str)" in source

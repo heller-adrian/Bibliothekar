@@ -21,16 +21,14 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       QUALIFIED_IMAGE_RUN: ${{ inputs.qualified_image_run }}
       IMAGE: ghcr.io/heller-adrian/bibliothekar
-      TAG: v1.1.2
-      CANDIDATE_TAG: v1.1.2-rc.9
-      CANDIDATE_BRANCH: patch/1.1.2-rc9-adoption-navigation
-      RELEASE_SOURCE: 9519eca9a8d0aed989299a8ed58cf95ecc294ed8
-      RELEASE_DIGEST: sha256:a62c29229192ec9eac433469d500ea57d4c8aebed974c5a3e0d89ba16439ad8a
-      RELEASE_QA_RUN: '45717141327'
-      EXPECTED_IMAGE_RUN: '45778043461'
-      PREVIOUS_TAG: v1.1.1
-      PREVIOUS_SOURCE: d18afab745126aaddd8d2a586e62bcc034b42b51
-      PREVIOUS_DIGEST: sha256:b47c8422ea53c6c3ec890e8f182643ef4f144a03ec770d1ab979bdf5f9121520
+      TAG: v1.1.3
+      CANDIDATE_BRANCH: codex/1.1.3-archive-inventory
+      BASELINE_RC_TAG: v1.1.3-rc.9
+      BASELINE_RC_SOURCE: 5b48ce17d7862733a8e66c1de9825e21670845f9
+      BASELINE_RC_DIGEST: sha256:e0d885a9f17d25d0ecdb919d4246f496cda9807fc8adebabc34b38aa79279dd9
+      PREVIOUS_TAG: v1.1.2
+      PREVIOUS_SOURCE: 9519eca9a8d0aed989299a8ed58cf95ecc294ed8
+      PREVIOUS_DIGEST: sha256:a62c29229192ec9eac433469d500ea57d4c8aebed974c5a3e0d89ba16439ad8a
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,29 +43,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$QUALIFIED_IMAGE_RUN" = "$EXPECTED_IMAGE_RUN"
+          [[ "$QUALIFIED_IMAGE_RUN" =~ ^[0-9]+$ ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
           test "v$(python -c 'from app import __version__; print(__version__)')" = "$TAG"
-          test "$(git ls-remote origin "refs/tags/$CANDIDATE_TAG" | cut -f1)" = "$RELEASE_SOURCE"
+          test "$(git ls-remote origin "refs/tags/$BASELINE_RC_TAG" | cut -f1)" = "$BASELINE_RC_SOURCE"
           test "$(git ls-remote origin "refs/tags/$PREVIOUS_TAG" | cut -f1)" = "$PREVIOUS_SOURCE"
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$BASELINE_RC_TAG" |
+            jq -e --arg tag "$BASELINE_RC_TAG" '.tag_name == $tag and .prerelease and (.draft | not)' >/dev/null
+          RELEASE_SOURCE="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFIED_IMAGE_RUN" |
+            jq -er '.head_sha | select(test("^[0-9a-f]{40}$"))')"
+          test "$RELEASE_SOURCE" != "$BASELINE_RC_SOURCE"
+          git merge-base --is-ancestor "$BASELINE_RC_SOURCE" "$RELEASE_SOURCE"
           git merge-base --is-ancestor "$RELEASE_SOURCE" HEAD
-          git diff --name-only "$RELEASE_SOURCE" HEAD -- > "$RUNNER_TEMP/stable-changed-paths"
-          python - "$RUNNER_TEMP/stable-changed-paths" <<'PY'
-          from pathlib import Path
-          import sys
-          allowed = {
-              ".github/workflows/publish-container.yml",
-              ".github/workflows/publish-qualified-stable.yml",
-              "qa/release/promote_stable_manifest.py",
-              "tests/backend/test_0500_audit_guards.py",
-          }
-          changed = set(Path(sys.argv[1]).read_text().splitlines())
-          assert changed <= allowed, sorted(changed - allowed)
-          PY
+          test "$(git rev-parse "$RELEASE_SOURCE^{tree}")" = "$(git rev-parse 'HEAD^{tree}')"
+          gh api "repos/$GITHUB_REPOSITORY/commits/$RELEASE_SOURCE/pulls?per_page=100" |
+            jq -e --arg source "$RELEASE_SOURCE" --arg main "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
+              any(.[]; .merged_at != null and .base.ref == "main" and .base.repo.full_name == $repo
+                and .head.repo.full_name == $repo and .head.sha == $source and .merge_commit_sha == $main)' >/dev/null
 
           evidence="$RELEASE_EVIDENCE"
-          mkdir -p "$evidence"/{backend,qa-summary,rc-release}
+          mkdir -p "$evidence"/{backend,qa-summary}
           qualify_run() {
             local id="$1" workflow="$2"
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" |
@@ -78,8 +74,14 @@ jobs:
                   and .head_branch == $branch and .head_repository.full_name == $repo)
                 | .run_attempt'
           }
-          qa_attempt="$(qualify_run "$RELEASE_QA_RUN" qa-tests.yml)"
           image_attempt="$(qualify_run "$QUALIFIED_IMAGE_RUN" publish-container.yml)"
+          gh run download "$QUALIFIED_IMAGE_RUN" --repo "$GITHUB_REPOSITORY" --name archive-inventory-qualified-image --dir "$evidence"
+          CANDIDATE_TAG="patch-${TAG#v}-$RELEASE_SOURCE"
+          RELEASE_DIGEST="$(jq -er --arg source "$RELEASE_SOURCE" --arg run "$QUALIFIED_IMAGE_RUN" --arg image "$IMAGE" \
+            --arg tag "$CANDIDATE_TAG" 'select(.source == $source and .image_run == $run and .image == $image and .tag == $tag)
+            | .digest | select(test("^sha256:[0-9a-f]{64}$"))' "$evidence/qualified-image.json")"
+          RELEASE_QA_RUN="$(jq -er '.qa_run | select(test("^[0-9]+$"))' "$evidence/qualified-image.json")"
+          qa_attempt="$(qualify_run "$RELEASE_QA_RUN" qa-tests.yml)"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_QA_RUN/attempts/$qa_attempt/jobs?per_page=100" |
             jq -e '
               (.jobs | map(.name) | sort) == (["adoption-preflight","backend-coverage"]
@@ -92,23 +94,11 @@ jobs:
                 and any(.steps[]; .name == "Verify the immutable release candidate image with native ZFS"
                   and .conclusion == "success")) ' >/dev/null
 
-          gh run download "$QUALIFIED_IMAGE_RUN" --repo "$GITHUB_REPOSITORY" --name rc112-rc9-qualified-image --dir "$evidence"
-          jq -e --arg source "$RELEASE_SOURCE" --arg run "$QUALIFIED_IMAGE_RUN" --arg image "$IMAGE" \
-            --arg tag "$CANDIDATE_TAG" --arg digest "$RELEASE_DIGEST" --arg qa "$RELEASE_QA_RUN" '
-            . == {source:$source, image_run:$run, image:$image, tag:$tag, digest:$digest, qa_run:$qa}
-          ' "$evidence/qualified-image.json" >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$CANDIDATE_TAG" |
-            jq -e --arg tag "$CANDIDATE_TAG" '.tag_name == $tag and .prerelease and (.draft | not)' >/dev/null
-          gh release download "$CANDIDATE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern qualified-image.json --pattern verified.json --dir "$evidence/rc-release"
-          cmp "$evidence/qualified-image.json" "$evidence/rc-release/qualified-image.json"
-          cmp "$evidence/verified.json" "$evidence/rc-release/verified.json"
-
           gh run download "$RELEASE_QA_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'backend-qa-part-*' --dir "$evidence/backend"
           gh run download "$RELEASE_QA_RUN" --repo "$GITHUB_REPOSITORY" --name "backend-coverage-$qa_attempt" --dir "$evidence/qa-summary"
           QA_SOURCE="$RELEASE_SOURCE" python qa/release/verify_backend_coverage.py "$evidence/backend" "$evidence/recomputed.json"
           jq -e --arg sha "$RELEASE_SOURCE" '.source == $sha and .status == "PASS" and .partitions == 8
-            and .collected == 2909 and .tested_once == .collected and .read_only_mount == "PASS"' "$evidence/recomputed.json" >/dev/null
+            and .collected >= 2971 and .tested_once == .collected and .read_only_mount == "PASS"' "$evidence/recomputed.json" >/dev/null
           cmp "$evidence/recomputed.json" "$evidence/qa-summary/coverage-summary.json"
           cmp "$evidence/recomputed.json" "$evidence/verified.json"
           grep -Fxq 'Grouped manual SMB work verified the combined ZIP and resumed partial moves after a container restart on native ZFS.' "$evidence/container-smoke.log"
@@ -118,11 +108,19 @@ jobs:
           grep -Fxq 'Upgrade from 1.1.1 retained the registered archive, receipt and SHA-256 on native ZFS.' "$evidence/container-smoke.log"
           grep -Fxq 'Prepared RC1 script resumed and registered after upgrade on native ZFS.' "$evidence/container-smoke.log"
           test "$(grep -Fxc 'Bound XMP reference and original/target SHA-256 verified on native ZFS.' "$evidence/container-smoke.log")" = 2
+          bash qa/release/verify_profiles.sh "$evidence/container-smoke.log"
 
           gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
             jq -e --arg previous "$PREVIOUS_TAG" --arg tag "$TAG" '
               (.tag_name == $previous or .tag_name == $tag) and (.draft | not) and (.prerelease | not)' >/dev/null
-          python qa/release/promote_stable_manifest.py check
+          {
+            echo "RELEASE_SOURCE=$RELEASE_SOURCE"
+            echo "RELEASE_DIGEST=$RELEASE_DIGEST"
+            echo "RELEASE_QA_RUN=$RELEASE_QA_RUN"
+            echo "CANDIDATE_TAG=$CANDIDATE_TAG"
+          } >> "$GITHUB_ENV"
+          RELEASE_SOURCE="$RELEASE_SOURCE" RELEASE_DIGEST="$RELEASE_DIGEST" RELEASE_QA_RUN="$RELEASE_QA_RUN" \
+            CANDIDATE_TAG="$CANDIDATE_TAG" python qa/release/promote_stable_manifest.py check
       - name: Publish stable version aliases and GitHub release
         shell: bash
         run: |
@@ -152,7 +150,7 @@ jobs:
           python qa/release/promote_stable_manifest.py version
           if [[ "$exists" == false ]]; then
             cat > "$evidence/stable-release-notes.md" <<NOTES
-          Bibliothekar $TAG promotes the qualified RC9 image by its exact OCI manifest digest.
+          Bibliothekar $TAG includes the changes accepted in RC9. Import acceptance and successful cancellation cleanup now appear only on the current page and disappear after a short interval.
 
           - Source commit: \`$RELEASE_SOURCE\`
           - Main integration: \`$GITHUB_SHA\`
@@ -160,7 +158,7 @@ jobs:
           - Verified image digest: \`$RELEASE_DIGEST\`
           - Previous latest digest: \`$PREVIOUS_DIGEST\`
 
-          [RC9 qualification](https://github.com/$GITHUB_REPOSITORY/releases/tag/$CANDIDATE_TAG) · [Full Backend QA](https://github.com/$GITHUB_REPOSITORY/actions/runs/$RELEASE_QA_RUN) · [Native ZFS container qualification](https://github.com/$GITHUB_REPOSITORY/actions/runs/$QUALIFIED_IMAGE_RUN) · [Stable promotion](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
+          [RC9](https://github.com/$GITHUB_REPOSITORY/releases/tag/$BASELINE_RC_TAG) · [Full Backend QA](https://github.com/$GITHUB_REPOSITORY/actions/runs/$RELEASE_QA_RUN) · [Native ZFS container qualification](https://github.com/$GITHUB_REPOSITORY/actions/runs/$QUALIFIED_IMAGE_RUN) · [Stable promotion](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)
           NOTES
             tag_options=(--target "$RELEASE_SOURCE")
             if [[ -n "$tag_ref" ]]; then tag_options+=(--verify-tag); fi
@@ -189,7 +187,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: stable-1.1.2-promotion-${{ github.run_attempt }}
+          name: stable-1.1.3-promotion-${{ github.run_attempt }}
           path: |
             ${{ env.RELEASE_EVIDENCE }}/registry-before.json
             ${{ env.RELEASE_EVIDENCE }}/promotion.json

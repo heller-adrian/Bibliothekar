@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
 from typing import Any, Literal
@@ -9,6 +9,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import urllib.error
 import urllib.parse
@@ -20,7 +21,7 @@ from functools import wraps
 
 from PIL import Image, ImageOps
 
-from fastapi.concurrency import contextmanager_in_threadpool
+from fastapi.concurrency import contextmanager_in_threadpool, run_in_threadpool
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from app import __version__
@@ -39,10 +40,12 @@ from app import view_cache
 from app.legacy_adoption_mode import (
     active_adoption, adoption_access, pending_initial_setup, initial_preferences_required,
 )
+from app.operation_scopes import register as _register_operation_scope
 from app.root_operations import RootOperationBusy, RootOperationError, protect, reserve, mutate, assert_workspace_startable, _identity, generation, admission
 from app import background_mutation_cancel as cancel_queue
 from app.background_activity import current_activity, clear_finished_activity
-from app import archive_batches
+from app import archive_batches, archive_inventory_scan
+from app.source_profile import DISABLED_MESSAGE, SOURCE_HELPER_ENABLED, removable_job
 from app import ssd_release_background as release_queue
 from app.live_inventory import refresh_live_event_inventories
 from app.global_workspace import build_global_workspace_summary
@@ -905,78 +908,52 @@ def _remove_cancelled_import_job(job_id: str) -> None:
         pass
 
 
-@protect(kind='import_cleanup', context_provider=lambda a: _root_request_context(), error_type=ValueError)
 def _discard_terminal_import_job(job_id: str) -> dict[str, int]:
+    result = _try_discard_terminal_import_job(job_id)
+    refusal = result.get("refusal")
+    if refusal:
+        raise ValueError(refusal)
+    return {"deleted_file_count": result["deleted_file_count"]}
+
+
+# Installed RC4/RC5 builds reserved the caller under its original name.
+# Give new cleanup attempts their own identity, even after a process crash.
+_register_operation_scope(_discard_terminal_import_job, 'import_cleanup')
+
+
+@protect(kind='import_cleanup', context_provider=lambda a: _root_request_context(), error_type=ValueError)
+def _try_discard_terminal_import_job(job_id: str) -> dict[str, int | str]:
     """Remove a failed/interrupted folder import and safe remnants.
 
     Restart recovery already turns running jobs into interrupted jobs. This
     cleanup is limited to terminal incomplete imports so it cannot race a live
     worker or erase a completed provenance record.
     """
+    from app.import_cleanup import discard_blocker, remove_empty_staging, valid_job_id
+
+    if not valid_job_id(job_id):
+        return {"refusal": "Ungültige Importkennung."}
     job = get_job(DATABASE_FILE, job_id)
     if job is None:
-        raise ValueError("Import wurde nicht gefunden.")
-    if (
-        str(job.get("kind") or "") != "sd_import"
-        or str(job.get("operation") or "") != "folder_import"
-    ):
-        raise ValueError("Nur Kamera-/Ordnerimporte können entfernt werden.")
-
-    state = str(job.get("state") or "")
+        return {"refusal": "Import wurde nicht gefunden."}
+    if job.get("kind") != "sd_import" or job.get("operation") != "folder_import":
+        return {"refusal": "Nur Kamera-/Ordnerimporte können entfernt werden."}
+    state = job.get("state")
     if state not in {"failed", "interrupted"}:
-        raise ValueError(
-            "Nur fehlgeschlagene oder unterbrochene Importe können entfernt werden."
-        )
+        return {"refusal": "Nur fehlgeschlagene oder unterbrochene Importe können entfernt werden."}
 
-    central_root = workspace_backup_root(WORKSPACE_PATH).resolve(strict=False)
-    if (central_root/'.incoming'/job_id/'move-journal.json').exists():
-        raise ValueError('import_recovery_required: Review the retained backup and resume the original import; no catalogue or source history was removed.')
-    removed_files = 0
+    central_root = storage_paths(WORKSPACE_PATH)["backup_root"]
+    staging = central_root / ".incoming" / job_id
+    protocol = LOG_PATH / "backups" / job_id
+    if discard_blocker(DATABASE_FILE, staging, protocol, job_id):
+        # Returning an expected refusal releases the reservation with the
+        # normal root checks. Exceptions after the first write remain fenced.
+        return {"refusal": "import_recovery_required: Importdaten bleiben zur Prüfung erhalten."}
 
-    with database_connection(DATABASE_FILE) as connection:
-        rows = connection.execute(
-            """
-            SELECT
-                original_relative_path,
-                current_root_kind,
-                current_relative_path,
-                size_bytes,
-                COALESCE(NULLIF(sha256_current, ''), sha256_original) AS sha256
-            FROM files
-            WHERE job_id = ?
-            ORDER BY id
-            """,
-            (job_id,),
-        ).fetchall()
-
-    from app.folder_import import discard_import_moves
-    def verify_candidate(candidate: Path, expected_size: int, expected_sha: str) -> None:
-        if not expected_sha or candidate.stat().st_size != expected_size:
-            raise ValueError("Dateigröße oder Prüfsumme fehlt bzw. weicht ab: " + str(candidate))
-        if sha256_file(candidate) != expected_sha:
-            raise ValueError("SHA-256 stimmt beim Bereinigen nicht mehr: " + str(candidate))
-
-    if rows or any(p.is_file() or p.is_symlink() for p in (central_root/'.incoming'/job_id).rglob('*')):
-        raise ValueError('import_recovery_required: Staged files and catalogue history remain intact. Review the original import; missing ownership evidence blocks automatic cleanup.')
-    removed_files = 0
-
-    incoming = (central_root / ".incoming" / job_id).resolve(strict=False)
-    try:
-        incoming.relative_to(central_root)
-    except ValueError as error:
-        raise ValueError("Unsicherer temporärer Importpfad.") from error
-    if incoming.exists():
-        for directory in sorted((p for p in incoming.rglob("*") if p.is_dir() and not p.is_symlink()),key=lambda p:len(p.parts),reverse=True):
-            directory.rmdir()
-        incoming.rmdir()
-    try:
-        incoming.parent.rmdir()
-    except OSError:
-        pass
-
+    remove_empty_staging(staging)
     _clear_import_cancel(job_id)
     _remove_cancelled_import_job(job_id)
-    return {"deleted_file_count": removed_files}
+    return {"deleted_file_count": 0}
 
 
 def _thumbnail_path(
@@ -1184,10 +1161,12 @@ async def library_context_middleware(request: Request, call_next):
     if request.method == "GET" and request.url.path == "/healthz":
         return await call_next(request)
     from app.managed_storage_health import inspect_storage
-    storage = inspect_storage(WORKSPACE_PATH,database=DATABASE_FILE)
+    # Storage validation can read a changed SQLite catalogue. Keep that I/O
+    # off the async request loop without changing the admission checks.
+    storage = await run_in_threadpool(inspect_storage, WORKSPACE_PATH, database=DATABASE_FILE)
     if request.method == "GET" and request.url.path == "/api/settings/recovery-diagnostics":
         return await call_next(request)
-    if request.url.path in {"/api/settings/storage-health", "/api/settings/storage-paths", "/api/settings/storage-recheck", "/api/settings/storage-initialize", "/api/settings/storage-replace", "/api/libraries"} and (request.url.path!='/api/libraries' or request.method=='GET'):
+    if request.url.path in {"/api/settings/storage-health", "/api/settings/storage-paths", "/api/settings/storage-recheck", "/api/settings/storage-initialize", "/api/settings/storage-replace", "/api/settings/appdata-restore", "/api/libraries"} and (request.url.path!='/api/libraries' or request.method=='GET'):
         return await call_next(request)
     if DATABASE_INITIALIZATION_ERROR and storage['ready']:
         storage = {**storage, 'ready':False, 'state':'UNAVAILABLE', 'operations_allowed':False, 'issues':[{'code':'source_inventory_conflict' if database_initialization_error_code(DATABASE_INITIALIZATION_ERROR)=='source_inventory_conflict' else 'startup_failed','path':str(WORKSPACE_PATH),'detail':DATABASE_INITIALIZATION_ERROR}]}
@@ -1321,6 +1300,7 @@ def synchronize_global_central_stock() -> dict[str, Any]:
 def reconcile_global_central_stock_state(
     *,
     force: bool = False,
+    check_same_size_content: bool = False,
 ) -> dict[str, Any]:
     global _CENTRAL_RECONCILE_LAST
     global _CENTRAL_RECONCILE_RESULT
@@ -1330,7 +1310,7 @@ def reconcile_global_central_stock_state(
     with _CENTRAL_RECONCILE_LOCK:
         now_monotonic = time.monotonic()
         if (
-            not force
+            not force and not check_same_size_content
             and _CENTRAL_RECONCILE_LAST > 0
             and now_monotonic - _CENTRAL_RECONCILE_LAST < 20.0
         ):
@@ -1364,9 +1344,10 @@ def reconcile_global_central_stock_state(
                     WORKSPACE_PATH,
                     library_id=library_id,
                     excluded_family_ids=blocked,
+                    check_same_size_content=check_same_size_content,
                 )
                 results[library_id] = state
-                if int(state.get("deleted_file_count") or 0):
+                if int(state.get("deleted_file_count") or 0) or int(state.get("modified_file_count") or 0):
                     changed = True
                     backfill_library_claims(
                         REGISTRY_DATABASE_FILE,
@@ -1443,21 +1424,28 @@ def process_claimed_job(
         "metadata_general_import",
         "trash_import",
     }
+    staged_entries = {}
+
+    def remember_staged(path, info):
+        staged_entries[path] = [info.st_dev, info.st_ino]
 
     try:
+        _guard_removable_job(job)
         settings = load_settings()
         storage = settings.get("storage", {})
 
         if operation == "sd_recheck":
             from app import sd_recheck
+            sd_card = not (job.get("result") or {}).get("source_root_key")
             try:
                 preflight_folder_import(Path(job["source_path"]), workspace_path, pool_probe_path,
                     processing_buffer_percent=int(storage.get("processing_buffer_percent",10)),
-                    safety_reserve_gib=int(storage.get("safety_reserve_gib",20)))
+                    safety_reserve_gib=int(storage.get("safety_reserve_gib",20)), sd_card=sd_card)
                 sd_recheck.run(database_file, REGISTRY_DATABASE_FILE, job,
                     source_root=_safe_root((job.get("result") or {}).get("source_root_key", "removable")),
                     origins=lambda database: sd_recheck.catalog_origins(database, REGISTRY_DATABASE_FILE),
-                    signature=quick_source_signature, stop=lambda: WORKER_STOP.is_set() or _import_cancel_requested(job_id))
+                    signature=(lambda path: quick_source_signature(path, sd_card=True)) if sd_card else quick_source_signature,
+                    stop=lambda: WORKER_STOP.is_set() or _import_cancel_requested(job_id))
             except InterruptedError as error:
                 with database_connection(database_file) as connection:
                     connection.execute("UPDATE jobs SET state='interrupted',stage='interrupted_after_restart',"
@@ -1555,7 +1543,8 @@ def process_claimed_job(
             stage_ranges = {
                 "starting": (0, 5),
                 "source_manifest": (5, 120),
-                "copying": (120, 430),
+                "duplicate_check": (120, 180),
+                "copying": (180, 430),
                 "backup_verification": (430, 620),
                 "snapshot_created": (620, 630),
                 "metadata_analysis": (630, 850),
@@ -1734,10 +1723,12 @@ def process_claimed_job(
             # The claimed job snapshot predates identity_callback and can have
             # a NULL source_signature (notably for queued Trash restores).
             measured_source_signature: str | None = None
+            reimport_of_job_id = job.get("duplicate_of_job_id")
+            checked_folder = bool((job.get("result") or {}).get("verified_folder_check"))
 
-            def persist_identity(signature: str, fingerprint: str) -> None:
-                nonlocal measured_source_signature
-                set_job_source_identity(
+            def persist_identity(signature: str, fingerprint: str, checksums: set[str]) -> None:
+                nonlocal measured_source_signature, reimport_of_job_id
+                persisted = set_job_source_identity(
                     database_file,
                     job_id,
                     source_signature=signature,
@@ -1745,7 +1736,8 @@ def process_claimed_job(
                     allow_completed_duplicate=(operation == "folder_import"),
                 )
                 measured_source_signature = signature
-                refresh_import_origins()
+                reimport_of_job_id = persisted.get("duplicate_of_job_id")
+                refresh_import_origins(checksums)
 
             def admit_families(
                 analysis: dict[str, Any],
@@ -1767,7 +1759,7 @@ def process_claimed_job(
                     analysis=analysis,
                     checksums=checksums,
                     sizes=sizes,
-                    reimport_of_job_id=job.get("duplicate_of_job_id") if operation == "folder_import" else None,
+                    reimport_of_job_id=reimport_of_job_id if operation == "folder_import" else None,
                 )
                 allowed, blocked = admitted_family_keys(
                     inventory,
@@ -1788,25 +1780,48 @@ def process_claimed_job(
             imported_sha256: set[str] = set()
             duplicate_origins: dict[tuple[int, str], dict[str, Any]] = {}
             duplicate_origins_by_sha: dict[str, dict[str, Any]] = {}
+            missing_source_hashes: set[str] = set()
 
-            def refresh_import_origins() -> None:
+            def refresh_import_origins(checksums: set[str]) -> None:
                 # Read after the active fingerprint decision, never use a
                 # pre-hash snapshot that predates another completed import.
                 imported_hashes.clear(); imported_sha256.clear()
                 duplicate_origins.clear(); duplicate_origins_by_sha.clear()
                 from app.sd_recheck import catalog_origins
-                origin_rows = catalog_origins(database_file, REGISTRY_DATABASE_FILE, exclude_job_id=job_id)
-                checked_folder=bool((job.get("result") or {}).get("verified_folder_check"))
+                message = "Vorhandene Kopien prüfen"
+                report_progress("verifying", "duplicate_check", 0, 0, message)
+                origin_rows = catalog_origins(database_file, REGISTRY_DATABASE_FILE,
+                                              exclude_job_id=job_id, checksums=checksums)
                 # After an explicitly confirmed storage loss, historical SHA
-                # is no longer evidence of a retained copy. Inspect every
-                # registered catalogue and verify real retained bytes before
-                # building the normal duplicate set (also for SD imports).
+                # is no longer evidence of a retained copy. Verify matching
+                # bytes across all registered catalogues (also for SD imports).
                 from app.root_operations import _control_location, _read
                 replacement_state = _read(_control_location(WORKSPACE_PATH)/'state.json',{})
                 loss_confirmed = bool(replacement_state.get('storage_replacements'))
-                if loss_confirmed or (operation == "folder_import" and (job.get("duplicate_of_job_id") or checked_folder)):
+                verify_copies = loss_confirmed or (
+                    operation == "folder_import" and (reimport_of_job_id or checked_folder)
+                )
+                if origin_rows and verify_copies:
                     from app.source_reimport import retained_origins
-                    origin_rows = retained_origins(REGISTRY_DATABASE_FILE, origin_rows)
+                    catalogue_hashes = {str(row["sha256"]) for row in origin_rows}
+                    last_update = 0.0
+
+                    def check_cancelled_copy(_bytes=0):
+                        if operation == "folder_import" and _import_cancel_requested(job_id):
+                            raise ImportCancelled("Import wurde vom Nutzer abgebrochen.")
+
+                    def report_candidates(current, total):
+                        nonlocal last_update
+                        check_cancelled_copy()
+                        now = time.monotonic()
+                        if current in {0, total} or now - last_update >= 0.5:
+                            report_progress("verifying", "duplicate_check", current, total, message)
+                            last_update = now
+
+                    origin_rows = retained_origins(REGISTRY_DATABASE_FILE, origin_rows,
+                                                   progress_callback=check_cancelled_copy,
+                                                   candidate_progress=report_candidates)
+                    missing_source_hashes.update(catalogue_hashes - {str(row["sha256"]) for row in origin_rows})
                 imported_hashes.update((int(row["size_bytes"]), str(row["sha256"])) for row in origin_rows)
                 imported_sha256.update(str(row["sha256"]) for row in origin_rows if row.get("sha256"))
                 for row in origin_rows:
@@ -1854,11 +1869,7 @@ def process_claimed_job(
             # verified-lost historical catalogue row as a physical collision.
             # refresh_import_origins() has verified present SHA-256 copies.
             # Ordinary imports still honor the full same-second history.
-            repairing_missing_backup = (
-                operation == "folder_import"
-                and bool(job.get("duplicate_of_job_id") or
-                         (job.get("result") or {}).get("verified_folder_check"))
-            )
+            checked_folder = bool((job.get("result") or {}).get("verified_folder_check"))
             # A captured snapshot here is too early: persist_identity()
             # refreshes imported_sha256 only after source hashing, inside the
             # worker. Resolve the verified copy set lazily in the callback.
@@ -1915,12 +1926,10 @@ def process_claimed_job(
                 digests = known_second_tokens.get(
                     (capture_second[:19], camera_token.casefold()), set()
                 )
-                if repairing_missing_backup:
-                    # Evaluate only after identity_callback refreshed the
-                    # SHA-verified retained copies. A lost copy may be
-                    # re-created at its old name, but an existing copy still
-                    # forces collision-free naming. Never overwrite a path.
-                    return bool(digests.intersection(imported_sha256))
+                if operation == "folder_import" and (reimport_of_job_id or checked_folder):
+                    # Only a positively established absence releases an old
+                    # name. Unrelated captures retain their catalogue names.
+                    return bool(digests - missing_source_hashes)
                 return bool(digests)
 
             if operation == 'folder_import' and (job.get('result') or {}).get('import_recovery') == 'resume':
@@ -1960,9 +1969,9 @@ def process_claimed_job(
                         if operation == "folder_import"
                         else None
                     ),
+                    staged_file_callback=remember_staged if operation == "folder_import" else None,
+                    sd_card=job.get("trigger_type") == "approved_sd",
                 )
-            if operation == "folder_import" and _import_cancel_requested(job_id):
-                raise ImportCancelled("Import wurde vom Nutzer abgebrochen.")
             organization = result.get("organization", {})
             if str(job.get("trigger_type") or "") in {"approved_sd", "usb_key"}:
                 set_job_source_volume_label(
@@ -2158,6 +2167,8 @@ def process_claimed_job(
             ),
         )
 
+        if operation == 'folder_import':
+            _clear_import_cancel(job_id)
         if operation == 'folder_import' and result.get('recovered'):
             from app.import_recovery import retain_completed_evidence
             retain_completed_evidence(database_file,REGISTRY_DATABASE_FILE,workspace_path,LOG_PATH,job_id)
@@ -2210,11 +2221,18 @@ def process_claimed_job(
                 )
 
     except ImportCancelled:
-        # Cancellation stops execution. It never deletes copied originals or
-        # immutable provenance; the history UI offers qualified continuation.
+        from app import import_cancellation
         try:
-            fail_job(database_file,job_id,stage='staging_retained',
-                     error_message='Import cancelled; staged copies and source history were retained for review.')
+            try:
+                cleanup = import_cancellation.prepare(
+                    database_file, REGISTRY_DATABASE_FILE, workspace_path, LOG_PATH, job_id,
+                    Path(job['source_path']), staged_entries,
+                )
+            except (OSError, PipelineError) as error:
+                print('Import cancellation kept staging:', job_id, str(error), flush=True)
+                import_cancellation.mark_cancelled(database_file, job_id, logs=LOG_PATH, refusal=error)
+            else:
+                import_cancellation.discard(database_file, job_id, *cleanup, logs=LOG_PATH)
         finally:
             _clear_import_cancel(job_id)
         return
@@ -2290,7 +2308,8 @@ def _claim_context_job(context, *, operation=None):
     # Legacy direct callers may claim SQL-only fixtures without a mounted
     # workspace. Registered workers and every physical operation stay strict.
     with admission(context,allow_missing_legacy=True):
-        return claim_next_job(context.database_path) if operation is None else claim_next_job(context.database_path,operation=operation)
+        kwargs = {"operation": operation} if operation is not None else {}
+        return _claim_profile_job(context.database_path, **kwargs)
 
 
 def claim_next_library_job(
@@ -2370,7 +2389,8 @@ RELEASE_WORKER_THREAD: Thread | None = None
 
 def process_background_release() -> bool:
     for context in list_active_library_contexts(REGISTRY_DATABASE_FILE):
-        if _release_for_context(context):return True
+        if _release_for_context(context) or archive_inventory_scan.process_next(context, RELEASE_WORKER_STOP.is_set):
+            return True
     return False
 
 
@@ -2459,7 +2479,7 @@ def _claim_runtime_job(last_library_id):
     with admission(import_context):
         global_import = None
         for operation in ['sd_recheck','folder_import','metadata_multiple_import','metadata_general_import','trash_import']:
-            global_import = claim_next_job(DATABASE_FILE,operation=operation)
+            global_import = _claim_profile_job(DATABASE_FILE, operation=operation)
             if global_import is not None:break
     if global_import is not None:
         claimed = (import_context, global_import)
@@ -3595,6 +3615,32 @@ def api_replace_storage(payload: dict[str, Any]) -> dict[str, Any]:
                 'storage_health':api_storage_health()}
 
 
+def _qualify_appdata_restore(**options):
+    import sqlite3
+    from app.appdata_restore import qualify
+    from app.legacy_adoption_paths import AdoptionError
+
+    try:
+        return qualify(WORKSPACE_PATH, DATABASE_FILE, REGISTRY_DATABASE_FILE, **options)
+    except (RootOperationError, AdoptionError, OSError, ValueError, sqlite3.Error) as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.get("/api/settings/appdata-restore", tags=["Einstellungen"])
+def api_preview_appdata_restore() -> dict[str, Any]:
+    return _qualify_appdata_restore()
+
+
+@app.post("/api/settings/appdata-restore", tags=["Einstellungen"])
+def api_confirm_appdata_restore(payload: dict[str, Any]) -> dict[str, Any]:
+    with _STORAGE_RECHECK_LOCK:
+        result = _qualify_appdata_restore(
+            confirmation=str(payload.get('confirmation', '')), token=str(payload.get('token', '')),
+        )
+        startup_database()
+        return {**result, 'storage_health': api_storage_health()}
+
+
 @app.get("/api/settings/storage-paths", tags=["Einstellungen"])
 def api_get_storage_paths() -> dict[str, Any]:
     status = api_storage_health()
@@ -4669,6 +4715,7 @@ def api_capabilities() -> dict[str, Any]:
     settings = load_settings()
 
     return {
+        "source_helper_enabled": SOURCE_HELPER_ENABLED,
         "trigger": settings.get("trigger", {}),
         "safety": settings.get("safety", {}),
         "storage": settings.get("storage", {}),
@@ -4699,10 +4746,10 @@ def api_capabilities() -> dict[str, Any]:
             "archive_transfer_ui": True,
             "ssd_release_after_archive": True,
             "archive_change_review_api": True,
-            "approved_sd_trigger": True,
-            "usb_key_trigger": True,
-            "real_sd_pipeline": True,
-            "external_drive_source": True,
+            "approved_sd_trigger": SOURCE_HELPER_ENABLED,
+            "usb_key_trigger": SOURCE_HELPER_ENABLED,
+            "real_sd_pipeline": SOURCE_HELPER_ENABLED,
+            "external_drive_source": SOURCE_HELPER_ENABLED,
             "folder_source_browser": True,
             "real_zfs_snapshot": False,
         },
@@ -4717,7 +4764,28 @@ MEDIA_SOURCE_EXTENSIONS = {
 }
 
 
+def _require_source_helper() -> None:
+    if not SOURCE_HELPER_ENABLED:
+        raise HTTPException(status_code=409, detail=DISABLED_MESSAGE)
+
+
+def _guard_removable_job(job: dict[str, Any]) -> None:
+    if not SOURCE_HELPER_ENABLED and removable_job(
+        job.get("operation"), job.get("trigger_type"), job.get("source_device_id"),
+        job.get("source_path"), job.get("result"), REMOVABLE_ROOT,
+    ):
+        _require_source_helper()
+
+
+def _claim_profile_job(database_path: Path, **kwargs):
+    return claim_next_job(
+        database_path, disabled_removable_root=None if SOURCE_HELPER_ENABLED else REMOVABLE_ROOT, **kwargs,
+    )
+
+
 def source_root_path(root_key: str) -> Path | None:
+    if str(root_key).strip() == "removable" and not SOURCE_HELPER_ENABLED:
+        return None
     return {
         "saved": IMPORT_ROOT,
         "removable": REMOVABLE_ROOT,
@@ -4726,6 +4794,8 @@ def source_root_path(root_key: str) -> Path | None:
 
 
 def _safe_root(root_key: str) -> Path:
+    if str(root_key).strip() == "removable":
+        _require_source_helper()
     root = source_root_path(root_key)
     if root is None:
         raise HTTPException(status_code=422, detail="Unbekannter Quellenbereich.")
@@ -4760,12 +4830,13 @@ def source_device_id_for_path(path: Path, root_key: str, root: Path) -> str | No
     return relative.parts[0] if relative.parts else None
 
 
-def import_source_summary(path: Path, root_key: str, root: Path) -> dict[str, Any]:
+def import_source_summary(path: Path, root_key: str, root: Path, *, preview: bool = False,
+                          sd_card: bool = False) -> dict[str, Any]:
     relative = path.relative_to(root).as_posix() or "."
     file_count = 0
     media_count = 0
     total_size = 0
-    source_device_id = source_device_id_for_path(path, root_key, root)
+    source_device_id = None if preview else source_device_id_for_path(path, root_key, root)
     from app.source_filter import should_ignore_source_path
     history_rows = (
         list_imported_source_files(DATABASE_FILE, source_device_id)
@@ -4782,27 +4853,39 @@ def import_source_summary(path: Path, root_key: str, root: Path) -> dict[str, An
     ignored_fast = 0
     history_paths = {str(row["relative_path"]) for row in history_rows}
     for item in path.rglob("*"):
-        if item.is_symlink() or not item.is_file():
-            continue
         try:
-            stat = item.stat()
-            size = stat.st_size
+            info = item.stat(follow_symlinks=False)
         except OSError:
             continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        size = info.st_size
         file_count += 1
         total_size += size
         relative_item = item.relative_to(path).as_posix()
-        if should_ignore_source_path(path, item) or item.suffix.lower() not in MEDIA_SOURCE_EXTENSIONS:
+        if should_ignore_source_path(path, item, sd_card=sd_card) or item.suffix.lower() not in MEDIA_SOURCE_EXTENSIONS:
             ignored_fast += 1
             continue
         media_count += 1
-        if (relative_item, int(size), int(stat.st_mtime_ns)) in fast_history:
+        if (relative_item, size, info.st_mtime_ns) in fast_history:
             already_imported_fast += 1
         elif relative_item in history_paths:
             changed_fast += 1
         else:
             new_fast += 1
-    signature = quick_source_signature(path)
+    counts = {
+        "root_key": root_key,
+        "relative_path": relative,
+        "name": path.name,
+        "file_count": file_count,
+        "media_file_count": media_count,
+        "total_size_bytes": total_size,
+    }
+    if preview:
+        # The browser only displays these counts. Import admission always
+        # does its own source and catalogue verification in the worker.
+        return counts
+    signature = quick_source_signature(path, sd_card=True) if sd_card else quick_source_signature(path)
     duplicate = find_folder_import_by_identity(
         DATABASE_FILE,
         source_signature=signature,
@@ -4837,12 +4920,7 @@ def import_source_summary(path: Path, root_key: str, root: Path) -> dict[str, An
     elif related or (previous and history_rows):
         import_status = "already_imported" if related else "no_changes"
     return {
-        "root_key": root_key,
-        "relative_path": relative,
-        "name": path.name,
-        "file_count": file_count,
-        "media_file_count": media_count,
-        "total_size_bytes": total_size,
+        **counts,
         "source_signature": signature,
         "source_device_id": source_device_id,
         "already_imported_file_count": already_imported_fast,
@@ -4890,6 +4968,7 @@ def discover_import_sources(root_key: str = "saved") -> list[dict[str, Any]]:
 
 
 def _helper_request(path: str, method: str = "GET", payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    _require_source_helper()
     data = None
     headers: dict[str, str] = {}
     if payload is not None:
@@ -4915,17 +4994,19 @@ def api_import_sources(force_refresh: bool = False) -> dict[str, Any]:
     # Die Darstellung bleibt kurz gecacht; Mount-Prüfung erfolgt unabhängig davon.
     db_path = DATABASE_FILE
     if not force_refresh:
-        cached = view_cache.get_snapshot(db_path, "import-sources", max_age_seconds=15)
+        cached = view_cache.get_snapshot(db_path, "import-sources", SOURCE_HELPER_ENABLED, max_age_seconds=15)
         if cached is not None and cached["mounted"] == IMPORT_ROOT.is_dir():
             return cached
-    sources = discover_import_sources("saved") + discover_import_sources("removable")
+    sources = discover_import_sources("saved")
+    if SOURCE_HELPER_ENABLED:
+        sources += discover_import_sources("removable")
     result = {
         "root": str(IMPORT_ROOT),
         "mounted": IMPORT_ROOT.is_dir(),
         "count": len(sources),
         "sources": sources,
     }
-    view_cache.put_snapshot(db_path, "import-sources", result)
+    view_cache.put_snapshot(db_path, "import-sources", result, SOURCE_HELPER_ENABLED)
     return result
 
 
@@ -4959,32 +5040,31 @@ def api_source_folders(root_key: str = "nas", relative_path: str = ".") -> dict[
         raise HTTPException(status_code=403, detail="Keine Leseberechtigung für diesen NAS-Ordner. Bitte die Freigabe- und Durchquerungsrechte prüfen.") from error
     if not current.is_dir():
         raise HTTPException(status_code=422, detail="Pfad ist kein Ordner.")
-    directories = []
+    rel = current.relative_to(root)
     try:
-        for child in sorted(current.iterdir(), key=lambda item: item.name.casefold()):
-            if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
-                continue
-            directories.append({"name": child.name, "relative_path": child.relative_to(root).as_posix()})
+        with os.scandir(current) as children:
+            names = sorted((child.name for child in children if not child.name.startswith(".")
+                            and child.is_dir(follow_symlinks=False)), key=str.casefold)
     except PermissionError as error:
         raise HTTPException(status_code=403, detail="Keine Leseberechtigung für diesen NAS-Ordner. Bitte die Freigabe- und Durchquerungsrechte prüfen.") from error
-    rel = current.relative_to(root)
     parent = None if not rel.parts else Path(*rel.parts[:-1]).as_posix() or "."
     return {
         "root_key": root_key,
         "relative_path": rel.as_posix() or ".",
         "parent_relative_path": parent,
-        "directories": directories,
+        "directories": [{"name": name, "relative_path": (rel / name).as_posix()} for name in names],
     }
 
 
 @app.get("/api/source-folder-summary", tags=["Import"])
-def api_source_folder_summary(root_key: str = "nas", relative_path: str = ".") -> dict[str, Any]:
+def api_source_folder_summary(root_key: str = "nas", relative_path: str = ".", preview: bool = False,
+                              sd_card: bool = False) -> dict[str, Any]:
     """Return statistics for the selected folder, not a discovered backup."""
     root = _safe_root(root_key)
     source = resolve_import_source(relative_path, root_key)
     if source == root:
         raise HTTPException(status_code=422, detail="Bitte einen einzelnen Quellordner auswählen.")
-    return import_source_summary(source, root_key, root)
+    return import_source_summary(source, root_key, root, preview=preview, sd_card=sd_card and root_key == "removable")
 
 
 def _folder_import_runtime_blocker() -> str | None:
@@ -5038,6 +5118,7 @@ def api_sd_recheck(task_id: str):
     job = get_job(DATABASE_FILE, task_id)
     if job is None or job.get("operation") != "sd_recheck":
         raise HTTPException(status_code=404, detail="SD-Prüfauftrag nicht gefunden.")
+    _guard_removable_job(job)
     return job
 
 
@@ -5057,6 +5138,8 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
     source_mode = str(payload.get("source_mode") or "folder").strip()
     if source_mode not in {"folder", "drive", "sd_card"} or (source_mode == "sd_card" and root_key != "removable"):
         raise HTTPException(status_code=422, detail="Ungültige Importquellenart.")
+    if root_key == "removable" or source_mode in {"drive", "sd_card"}:
+        _require_source_helper()
     source = resolve_import_source(relative_value, root_key)
     root = _safe_root(root_key)
     source_device_id = source_device_id_for_path(source, root_key, root)
@@ -5093,10 +5176,11 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
             source, WORKSPACE_PATH, WORKSPACE_PATH,
             processing_buffer_percent=int(storage.get("processing_buffer_percent", 10)),
             safety_reserve_gib=int(storage.get("safety_reserve_gib", 20)),
+            sd_card=True,
         )
     except (PipelineError, OSError, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
-    source_signature = quick_source_signature(source)
+    source_signature = quick_source_signature(source, sd_card=True)
     duplicate = find_folder_import_by_identity(
         DATABASE_FILE,
         source_signature=source_signature,
@@ -5107,7 +5191,7 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
     # explicitly not an integrity check; the confirmed path below remains strict.
     if (not confirmed and root_key == "removable" and payload.get("source_mode") == "sd_card"
             and source_device_id and (duplicate is None or duplicate.get("state") == "completed")):
-        summary = import_source_summary(source, root_key, root)
+        summary = import_source_summary(source, root_key, root, sd_card=True)
         count = int(summary["media_file_count"])
         if (summary["has_import_history"] and count > 0
                 and summary["already_imported_file_count"] == count
@@ -5120,7 +5204,7 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
             history = [row for row in list_imported_source_files(DATABASE_FILE, source_device_id)
                        if (str(row["relative_path"]), int(row["size_bytes"]), int(row.get("modified_at_ns") or 0)) in current]
             wanted = {str(row["sha256"]) for row in history}
-            origins = [row for row in list_imported_media_origins(DATABASE_FILE) if str(row["sha256"]) in wanted]
+            origins = list_imported_media_origins(DATABASE_FILE, checksums=wanted)
             present = set()
             try:
                 present = {str(row["sha256"]) for row in catalogued_copy_presence(REGISTRY_DATABASE_FILE, origins)} if origins else set()
@@ -5182,22 +5266,36 @@ def api_run_folder_import(payload: dict[str, Any]) -> JSONResponse:
 
 # Der Import-/Prüfverlauf ist eine separate, paginierte Anzeige und verändert
 # weder die Sicherungsdateien noch die fachlichen Auftragszustände.
+_IMPORT_HISTORY_JOBS = """(operation IN ('folder_import', 'metadata_fixture_analysis', 'sd_import')
+    OR (operation='legacy_simulation' AND kind IN ('sd_import','simulation')))"""
+
+
 @app.get("/api/import-history", tags=["Import"])
 def api_import_history(
     offset: int = 0, limit: int = 5, hidden: bool = False, count_only: bool = False,
 ) -> dict[str, Any]:
     offset = max(0, int(offset))
     limit = max(1, min(int(limit), 50))
-    where = """(operation IN ('folder_import', 'metadata_fixture_analysis', 'sd_import')
-                 OR (operation='legacy_simulation' AND kind IN ('sd_import','simulation')))
-                 AND operation NOT IN ('metadata_general_import','metadata_multiple_import')
-                 AND history_hidden=?"""
+    where = _IMPORT_HISTORY_JOBS + " AND history_hidden=?"
+    if hidden:
+        # Only completed imports are reversibly hidden. Failed imports marked
+        # as hidden are dismissed from the history, including this drawer.
+        where += " AND state='completed'"
+    cleaned = None
     with database_connection(DATABASE_FILE) as conn:
         total = int(conn.execute(
             "SELECT COUNT(*) FROM jobs WHERE " + where, (int(hidden),)
         ).fetchone()[0])
         if count_only:
             return {"jobs": [], "total": total, "has_more": False}
+        if not hidden and offset == 0:
+            recent = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+            cleaned = conn.execute(
+                """SELECT id, source_volume_label FROM jobs
+                   WHERE operation='folder_import' AND stage='cancelled' AND finished_at>=?
+                     AND json_extract(result_json, '$.import_cancellation.outcome')='cleaned'
+                   ORDER BY finished_at DESC, id DESC LIMIT 1""", (recent,),
+            ).fetchone()
         ids = [
             str(row[0]) for row in conn.execute(
                 "SELECT id FROM jobs WHERE " + where
@@ -5244,12 +5342,21 @@ def api_import_history(
             except Exception as error:
                 item["backup_delete_reason"] = str(error)
         rows.append(item)
+    from app.import_cleanup import discard_blocker, valid_job_id
+    central_root = storage_paths(WORKSPACE_PATH)["backup_root"]
     for item in rows:
-        ident=str(item.get('id') or '')
-        item['import_recovery_available'] = bool(item.get('operation')=='folder_import' and item.get('state') in {'failed','interrupted'} and (
-            (workspace_backup_root(WORKSPACE_PATH)/'.incoming'/ident/'move-journal.json').is_file()
-            or (LOG_PATH/'backups'/ident/'move-journal.json').is_file()))
-    return {"jobs": rows, "total": total, "has_more": offset + len(rows) < total}
+        if item.get('operation') != 'folder_import' or item.get('state') not in {'failed', 'interrupted'}:
+            continue
+        ident = str(item.get('id') or '')
+        staging = central_root / '.incoming' / ident
+        protocol = LOG_PATH / 'backups' / ident
+        item['import_discard_blocked'] = bool(discard_blocker(DATABASE_FILE, staging, protocol, ident))
+        item['import_recovery_available'] = valid_job_id(ident) and (
+            (staging / 'move-journal.json').is_file() or (protocol / 'move-journal.json').is_file())
+    result = {"jobs": rows, "total": total, "has_more": offset + len(rows) < total}
+    if cleaned is not None:
+        result["recent_cleaned_import"] = dict(cleaned)
+    return result
 
 
 @app.post("/api/import-history/{job_id}/visibility", tags=["Import"])
@@ -5259,23 +5366,35 @@ def api_import_history_visibility(job_id: str, payload: dict[str, Any]) -> dict[
     if not isinstance(hidden, bool):
         raise HTTPException(status_code=422, detail="Sichtbarkeit muss true oder false sein.")
     with database_connection(DATABASE_FILE) as conn:
-        row = conn.execute(
-            "SELECT id, operation, kind, state FROM jobs WHERE id=?", (job_id,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Import nicht gefunden.")
-        if not (
-            row["operation"] in ("folder_import", "metadata_fixture_analysis", "sd_import")
-            or (row["operation"] == "legacy_simulation" and row["kind"] in ("sd_import","simulation"))
-        ):
-            raise HTTPException(status_code=409, detail="Dieser Auftrag ist kein Importverlauf.")
-        if hidden and row["state"] != "completed":
-            raise HTTPException(status_code=409, detail="Nur abgeschlossene Importe ausblenden.")
-        conn.execute(
-            "UPDATE jobs SET history_hidden=? WHERE id=?", (int(hidden), job_id)
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        if _import_history_job_state(conn, job_id) != "completed":
+            raise HTTPException(status_code=409, detail="Nur abgeschlossene Importe ein- oder ausblenden.")
+        conn.execute("UPDATE jobs SET history_hidden=? WHERE id=?", (int(hidden), job_id))
     view_cache.invalidate(DATABASE_FILE)
     return {"job_id": job_id, "hidden": hidden}
+
+
+def _import_history_job_state(conn, job_id: str) -> str:
+    row = conn.execute(
+        "SELECT state, " + _IMPORT_HISTORY_JOBS + " AS in_history FROM jobs WHERE id=?", (job_id,),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Import nicht gefunden.")
+    if not row["in_history"]:
+        raise HTTPException(status_code=409, detail="Dieser Auftrag ist kein Importverlauf.")
+    return row["state"]
+
+
+@app.delete("/api/import-history/{job_id}", tags=["Import"])
+@_root_request
+def api_dismiss_import_history(job_id: str) -> dict[str, Any]:
+    with database_connection(DATABASE_FILE) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if _import_history_job_state(conn, job_id) not in {"failed", "interrupted"}:
+            raise HTTPException(status_code=409, detail="Nur fehlgeschlagene oder unterbrochene Importe können aus dem Verlauf entfernt werden.")
+        conn.execute("UPDATE jobs SET history_hidden=1 WHERE id=?", (job_id,))
+    view_cache.invalidate(DATABASE_FILE)
+    return {"job_id": job_id, "removed_from_history": True}
 
 
 @app.post('/api/jobs/{job_id}/import-recovery', tags=['Import'])
@@ -5283,6 +5402,10 @@ def api_import_history_visibility(job_id: str, payload: dict[str, Any]) -> dict[
 def api_import_recovery(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     from app.import_recovery import qualify
     try:
+        if payload.get("action") == "resume":
+            job = get_job(DATABASE_FILE, job_id)
+            if job is not None:
+                _guard_removable_job(job)
         proof=qualify(DATABASE_FILE,REGISTRY_DATABASE_FILE,WORKSPACE_PATH,LOG_PATH,job_id)
         if proof['job']['state'] not in {'failed','interrupted'}:
             raise ValueError('import_recovery_job_not_terminal: '+job_id)
@@ -5295,7 +5418,7 @@ def api_import_recovery(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                 row=c.execute("SELECT result_json FROM jobs WHERE id=? AND state IN ('failed','interrupted')",(job_id,)).fetchone()
                 if row is None:raise ValueError('import_recovery_job_changed')
                 result=json.loads(row['result_json'] or '{}');result['import_recovery']='resume'
-                c.execute("UPDATE jobs SET state='queued',stage='recovery_queued',error_message=NULL,result_json=?,progress_message=? WHERE id=?",
+                c.execute("UPDATE jobs SET state='queued',stage='recovery_queued',history_hidden=0,error_message=NULL,result_json=?,progress_message=? WHERE id=?",
                     (json.dumps(result),'Verified original import queued for continuation.',job_id))
             from app import operation_health
             if not operation_health.inspect(WORKSPACE_PATH)['writes_allowed']:
@@ -5303,7 +5426,7 @@ def api_import_recovery(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
                 from app.library_context import _context_from_row
                 context=_context_from_row(get_library(REGISTRY_DATABASE_FILE,'main',active_only=False))
                 with admission(context):
-                    recovered_job=claim_next_job(DATABASE_FILE,job_id=job_id)
+                    recovered_job=_claim_profile_job(DATABASE_FILE, job_id=job_id)
                 if recovered_job is None:raise ValueError('import_recovery_job_not_claimed')
                 process_claimed_job(recovered_job,library_context=context)
         elif action=='retain':
@@ -5322,18 +5445,14 @@ def api_import_recovery(job_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     "/api/jobs",
     tags=["Aufträge"],
 )
-def api_jobs() -> dict[str, Any]:
-    try:
-        reconcile_global_central_stock_state(
-            force=False
-        )
-    except Exception as error:
-        print(
-            f"Zentralbestands-Abgleich übersprungen: {error}",
-            flush=True,
-        )
+def api_jobs(observe_workspace: bool = True, include_backup_deletion: bool = True) -> dict[str, Any]:
+    if observe_workspace:
+        try:
+            reconcile_global_central_stock_state(force=False)
+        except Exception as error:
+            print(f"Zentralbestands-Abgleich übersprungen: {error}", flush=True)
     jobs = list_jobs()
-    central_root = workspace_backup_root(WORKSPACE_PATH)
+    central_root = workspace_backup_root(WORKSPACE_PATH) if include_backup_deletion else None
 
     lifecycle_by_job = {
         str(item.get("job_id") or ""): item
@@ -5342,7 +5461,8 @@ def api_jobs() -> dict[str, Any]:
     stage_ranges = {
         "starting": (0, 5),
         "source_manifest": (5, 120),
-        "copying": (120, 430),
+        "duplicate_check": (120, 180),
+        "copying": (180, 430),
         "backup_verification": (430, 620),
         "snapshot_created": (620, 630),
         "metadata_analysis": (630, 850),
@@ -5384,7 +5504,8 @@ def api_jobs() -> dict[str, Any]:
             )
 
         if (
-            str(job.get("kind") or "") == "sd_import"
+            central_root is not None
+            and str(job.get("kind") or "") == "sd_import"
             and str(job.get("operation") or "") == "folder_import"
             and str(job.get("state") or "") == "completed"
         ):
@@ -5422,15 +5543,24 @@ def api_cancel_import(job_id: str, force: bool = False) -> JSONResponse:
     job = get_job(DATABASE_FILE, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Import wurde nicht gefunden.")
-    if job.get("operation")=="sd_recheck":
+    if job.get("operation") == "sd_recheck":
         with database_connection(DATABASE_FILE) as connection:
             connection.execute("BEGIN IMMEDIATE")
-            changed=connection.execute("UPDATE jobs SET state='failed',stage='cancelled',error_message=?,progress_message=? WHERE id=? AND operation='sd_recheck' AND state IN ('queued','copying','verifying')",
-                ("Prüfung abgebrochen. Keine Dateien verändert.","Prüfung abgebrochen. Keine Dateien verändert.",job_id)).rowcount
-        if changed:
-            _request_import_cancel(job_id)
-            return JSONResponse(status_code=202,content={"accepted":True,"cancelled":True})
-        raise HTTPException(status_code=409,detail="Prüfung ist bereits beendet. Einen vorgemerkten Import separat prüfen.")
+            current = connection.execute("SELECT state,stage FROM jobs WHERE id=? AND operation='sd_recheck'", (job_id,)).fetchone()
+            if current is None:
+                raise HTTPException(status_code=404, detail="Import nicht gefunden.")
+            if current["state"] in {"queued", "copying", "verifying"}:
+                if current["state"] != "queued":
+                    _request_import_cancel(job_id)
+                now = datetime.now(timezone.utc).isoformat()
+                connection.execute(
+                    """UPDATE jobs SET state='failed',stage='cancelled',error_message=NULL,progress_message=?,
+                       updated_at=?,finished_at=? WHERE id=?""",
+                    ("Prüfung abgebrochen. Keine Dateien verändert.", now, now, job_id),
+                )
+            elif current["stage"] != "cancelled":
+                raise HTTPException(status_code=409, detail="Prüfung ist bereits beendet. Einen vorgemerkten Import separat prüfen.")
+        return JSONResponse(status_code=202, content={"accepted": True, "cancelled": True})
     if (
         str(job.get("kind") or "") != "sd_import"
         or str(job.get("operation") or "") != "folder_import"
@@ -5469,6 +5599,11 @@ def api_cancel_import(job_id: str, force: bool = False) -> JSONResponse:
         "analyzing_metadata",
         "organizing",
     }:
+        if (job or {}).get("stage") in {"workspace_verification", "completed"}:
+            return JSONResponse(status_code=202, content={
+                "accepted": False, "cancelled": False,
+                "message": "Der Import wird bereits abgeschlossen.",
+            })
         if force:
             # Ein eskalierter Abbruch darf erst nach einer Wartefrist erfolgen.
             info = _import_cancel_info(job_id)
@@ -5491,10 +5626,14 @@ def api_cancel_import(job_id: str, force: bool = False) -> JSONResponse:
         )
 
     if state == "completed":
-        raise HTTPException(
-            status_code=409,
-            detail="Der Import ist bereits abgeschlossen und kann nicht mehr abgebrochen werden.",
-        )
+        return JSONResponse(status_code=202, content={
+            "accepted": False, "cancelled": False,
+            "message": "Der Import ist bereits abgeschlossen.",
+        })
+    if state == "failed" and (job or {}).get("stage") == "cancelled":
+        return JSONResponse(status_code=202, content={
+            "accepted": True, "cancelled": True, "message": "Import abgebrochen.",
+        })
     raise HTTPException(
         status_code=409,
         detail="Dieser Import kann in seinem aktuellen Zustand nicht abgebrochen werden.",
@@ -5625,14 +5764,47 @@ def api_backups() -> dict[str, Any]:
     "/api/archive/summary",
     tags=["Archivübernahme"],
 )
-def api_archive_summary(force_refresh: bool = False) -> dict[str, Any]:
+def api_archive_summary(
+    force_refresh: bool = False,
+    created_at: str | None = None,
+    event_id: str | None = None,
+) -> dict[str, Any]:
+    if (created_at is None) != (event_id is None) or (
+        created_at is not None and (not created_at or not event_id)
+    ):
+        raise HTTPException(status_code=400, detail="Ungültige Archivverlaufsposition.")
+    before = (created_at, event_id) if created_at is not None else None
     db_path = current_database_file()
     if not force_refresh:
-        cached = view_cache.get_snapshot(db_path, "archive", max_age_seconds=20)
+        cached = view_cache.get_snapshot(db_path, "archive", before)
         if cached is not None:
             return cached
-    result = list_archive_candidates(db_path, current_archive_root(), observe_current=True)
-    view_cache.put_snapshot(db_path, "archive", result)
+    stamp = view_cache.database_stamp(db_path)
+    result = list_archive_candidates(
+        db_path, current_archive_root(), paginate_history=True, history_before=before,
+    )
+    view_cache.put_snapshot(db_path, "archive", result, before, observed_stamp=stamp)
+    return result
+
+
+@app.get("/api/settings/archive-inventory", tags=["Archiv"])
+def api_archive_inventory_status() -> dict[str, Any]:
+    return archive_inventory_scan.status(current_database_file())
+
+
+@app.post("/api/settings/archive-inventory", tags=["Archiv"], status_code=202)
+@_root_request
+def api_start_archive_inventory() -> dict[str, Any]:
+    result = archive_inventory_scan.enqueue(current_database_file())
+    RELEASE_WORKER_WAKE.set()
+    return result
+
+
+@app.post("/api/settings/archive-inventory/{scan_id}/cancel", tags=["Archiv"])
+@_root_request
+def api_cancel_archive_inventory(scan_id: str) -> dict[str, Any]:
+    result = archive_inventory_scan.cancel(current_database_file(), scan_id)
+    RELEASE_WORKER_WAKE.set()
     return result
 
 
@@ -7413,13 +7585,6 @@ def api_job_events(
             detail="Auftrag wurde nicht gefunden.",
         )
 
-    refresh_live_event_inventories(
-        current_database_file(),
-        current_workspace_root(),
-        current_archive_root(),
-        job_id=job_id,
-    )
-
     events = list_job_events(
         current_database_file(),
         job_id,
@@ -9185,25 +9350,18 @@ def api_event_preview(
 @app.get("/api/events/search", tags=["Ereignisse"])
 def api_search_events(
     q: str = "", limit: int = 25, offset: int = 0,
-    physical_refresh: bool = True,
+    physical_refresh: bool = False,
 ) -> dict[str, Any]:
     db_path = current_database_file()
     from app.operation_health import read_only
-    must_check = not read_only() and (physical_refresh or view_cache.needs_first_physical_check(db_path))
-    if must_check:
-        refresh_live_event_inventories(
-            db_path, current_workspace_root(), current_archive_root()
-        )
-        reconcile_global_central_stock_state(force=True)
-        detect_all_event_structure_changes(db_path, current_workspace_root())
-        view_cache.mark_physical_checked(db_path)
-        view_cache.invalidate(db_path)
-    if not must_check:
-        result = view_cache.get_snapshot(db_path, "events", q, limit, offset)
-        if result is not None:
-            return result
+    if physical_refresh and not read_only():
+        api_refresh_workspace_state()
+    result = view_cache.get_snapshot(db_path, "events", q, limit, offset)
+    if result is not None:
+        return result
+    stamp = view_cache.database_stamp(db_path)
     result = search_events(db_path, query=q, limit=limit, offset=offset)
-    view_cache.put_snapshot(db_path, "events", result, q, limit, offset)
+    view_cache.put_snapshot(db_path, "events", result, q, limit, offset, observed_stamp=stamp)
     return result
 
 
@@ -9754,12 +9912,13 @@ def api_repair_all_external_changes() -> dict[str, Any]:
             current_database_file(),
             current_workspace_root(),
             current_archive_root(),
+            workspace_only=True,
         )
         reconcile_global_central_stock_state(
             force=True
         )
         detect_all_event_structure_changes(
-            current_database_file(), current_workspace_root()
+            current_database_file(), current_workspace_root(), workspace_only=True
         )
         result["state"] = list_external_change_state(
             current_database_file()
@@ -9791,10 +9950,11 @@ def api_accept_external_filename_rename(
             current_database_file(),
             current_workspace_root(),
             current_archive_root(),
+            workspace_only=True,
         )
         reconcile_global_central_stock_state(force=True)
         detect_all_event_structure_changes(
-            current_database_file(), current_workspace_root()
+            current_database_file(), current_workspace_root(), workspace_only=True
         )
         view_cache.invalidate(current_database_file())
         return result
@@ -9823,12 +9983,13 @@ def api_repair_external_change(
             current_database_file(),
             current_workspace_root(),
             current_archive_root(),
+            workspace_only=True,
         )
         reconcile_global_central_stock_state(
             force=True
         )
         detect_all_event_structure_changes(
-            current_database_file(), current_workspace_root()
+            current_database_file(), current_workspace_root(), workspace_only=True
         )
         return result
     except ExternalChangeError as error:
@@ -9921,12 +10082,14 @@ def api_refresh_workspace_state() -> dict[str,Any]:
     phases={}
     try:
         phases['inventory']=refresh_live_event_inventories(context.database_path,
-            current_workspace_root(),context.archive_root)
-        phases['central_stock']=reconcile_global_central_stock_state(force=True)
-        phases['structure']=detect_all_event_structure_changes(context.database_path,current_workspace_root())
+            current_workspace_root(),context.archive_root,workspace_only=True)
+        phases['central_stock']=reconcile_global_central_stock_state(force=True,check_same_size_content=True)
+        phases['structure']=detect_all_event_structure_changes(
+            context.database_path,current_workspace_root(),workspace_only=True,
+            observed_event_ids=set(phases["inventory"]["events"]),
+        )
         phases['claims']=backfill_library_claims(REGISTRY_DATABASE_FILE,
             database_path=context.database_path,library_id=context.library_id)
-        view_cache.mark_physical_checked(context.database_path)
         view_cache.invalidate(context.database_path)
         return {'refreshed':True,'phases':phases}
     except (OSError,ValueError,RuntimeError) as error:
@@ -9938,15 +10101,9 @@ def api_refresh_workspace_state() -> dict[str,Any]:
 @app.get("/api/workspace/summary", tags=["Arbeitsbereich"])
 def api_global_workspace_summary(
     jobs: str = "",
-    physical_refresh: bool = True,
+    physical_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Canonical library workspace projection; independent of the display cache.
-
-    The first inspection per process remains physical. A user-requested
-    physical_refresh=True forces verification; ordinary view reads reuse
-    a DB-stamp-scoped snapshot. Any destructive action checks physical truth
-    separately and must not trust this display snapshot.
-    """
+    """Project the saved Workspace catalogue. Explicit refresh observes its physical stock."""
     selected = [
         part.strip()
         for part in str(jobs or "").split(",")
@@ -9961,33 +10118,13 @@ def api_global_workspace_summary(
 
     db_path = current_database_file()
     from app.operation_health import read_only
-    must_check = not read_only() and (physical_refresh or view_cache.needs_first_physical_check(db_path))
-    if must_check:
-        refresh_live_event_inventories(
-            db_path,
-            current_workspace_root(),
-            current_archive_root(),
-        )
-        reconcile_global_central_stock_state(
-            force=True
-        )
-        detect_all_event_structure_changes(
-            current_database_file(), current_workspace_root()
-        )
-        backfill_library_claims(
-            REGISTRY_DATABASE_FILE,
-            database_path=current_database_file(),
-            library_id=current_library_context().library_id,
-        )
-
-        view_cache.mark_physical_checked(db_path)
-        view_cache.invalidate(db_path)
+    if physical_refresh and not read_only():
+        api_refresh_workspace_state()
 
     cache_key = (tuple(sorted(selected)),view_cache.database_stamp(REGISTRY_DATABASE_FILE))
-    if not must_check:
-        cached = view_cache.get_snapshot(db_path, "workspace", cache_key)
-        if cached is not None:
-            return cached
+    cached = view_cache.get_snapshot(db_path, "workspace", cache_key)
+    if cached is not None:
+        return cached
 
     snapshot_stamp=view_cache.database_stamp(db_path)
     with database_connection(db_path) as connection:
@@ -10048,13 +10185,6 @@ def api_workspace_summary(
             detail="Auftrag wurde nicht gefunden.",
         )
 
-    live_inventory = refresh_live_event_inventories(
-        current_database_file(),
-        current_workspace_root(),
-        current_archive_root(),
-        job_id=job_id,
-    )
-
     blocked = blocked_family_ids(
         REGISTRY_DATABASE_FILE,
         database_path=current_database_file(),
@@ -10104,7 +10234,6 @@ def api_workspace_summary(
 
     return {
         "job": job,
-        "live_inventory": live_inventory,
         "day_groups": day_groups,
         "event_count": len(events),
         "events": events,
@@ -11377,7 +11506,7 @@ def web_app_manifest(request: Request) -> JSONResponse:
     include_in_schema=False,
 )
 def index() -> str:
-    return apply_shell("""
+    html = """
 <!doctype html>
 <html lang="de">
 <head>
@@ -12020,6 +12149,7 @@ def index() -> str:
         <span class="bk-copy-warning"><strong>Achtung:</strong> Sicherungen werden als Kopie angelegt und belegen zusätzlichen Speicherplatz.</span>
       </div>
 
+      <!-- helper-controls -->
       <div id="bk-source-picker" class="bk-source-picker" aria-label="Importquelle wählen">
         <button type="button" class="bk-source-option active" data-source-mode="sd">
           <span class="bk-source-option-icon"><svg viewBox="0 0 24 24"><path d="M7 3h8l3 3v15H7z"/><path d="M10 3v5h5V3M10 13h5M10 16h5"/></svg></span>
@@ -12107,6 +12237,7 @@ def index() -> str:
             </div>
           </section>
 
+          <!-- /helper-controls -->
           <section class="bk-source-pane" data-source-pane="folder" hidden>
             <h3>Sicherungsordner auswählen</h3>
             <p class="section-description">
@@ -12116,7 +12247,8 @@ def index() -> str:
             <div class="folder-browser">
               <select id="folder-root-select" aria-label="Quellenbereich">
                 <option value="nas">NAS-Speicher</option>
-                <option value="removable">Eingebundene Wechselmedien</option>
+                <!-- helper-controls --><option value="removable">Eingebundene Wechselmedien</option><!-- /helper-controls -->
+                <!-- saved-source-option -->
               </select>
               <div class="folder-path" id="folder-path">/</div>
               <div class="folder-list" id="folder-list"></div>
@@ -12128,8 +12260,10 @@ def index() -> str:
             </div>
 
           </section>
+      <!-- helper-controls -->
         </div>
       </details>
+      <!-- /helper-controls -->
     </section>
 
     <div class="bk-metadata-toolbar">
@@ -12149,6 +12283,7 @@ def index() -> str:
     </div>
 
     <section>
+      <p class="notice" id="import-action-notice" role="status" hidden></p>
       <div class="bk-import-head">
         <h2 class="bk-title-help bk-import-history-title" role="button" tabindex="0" aria-expanded="false" aria-label="Hilfe zum Verlauf" data-bk-title-help data-help="Jeder Eintrag zeigt einen Importvorgang. Fortschritt und Status aktualisieren sich automatisch; technische Details bleiben ausklappbar.">Import- und Prüfverlauf</h2>
         <button class="bk-help" type="button" aria-label="Hilfe zum Verlauf" data-help="Jeder Eintrag zeigt einen Importvorgang. Fortschritt und Status aktualisieren sich automatisch; technische Details bleiben ausklappbar.">?</button>
@@ -12197,6 +12332,7 @@ def index() -> str:
     const noticeElement =
       document.getElementById("notice");
 
+    const sourceHelperEnabled = __SOURCE_HELPER_ENABLED__;
     const sdSourceDetail =
       document.getElementById("sd-source-detail");
 
@@ -12237,6 +12373,7 @@ def index() -> str:
 
     const stageLabels = {
       starting: "Vorbereitung", source_manifest: "Quelle inventarisieren",
+      duplicate_check: "Vorhandene Kopien prüfen",
       copying: "Dateien kopieren", backup_verification: "Sicherung prüfen",
       snapshot_created: "Prüfbeleg erstellen",
       metadata_analysis: "Aufnahmen analysieren",
@@ -12246,6 +12383,8 @@ def index() -> str:
       completed: "Abgeschlossen"
     };
     const cancelEscalationPrompted = new Set();
+    let pendingImportCancellation = null;
+    let importActionNoticeTimer;
     const stateLabels = {
       queued: "Wartet",
       copying: "Kopiert",
@@ -12465,6 +12604,10 @@ def index() -> str:
       if (job.state === "interrupted" || job.state === "failed") {
         return "—";
       }
+      if (job.operation === "folder_import") {
+        // Weighted steps do not measure throughput or the cost of later stages.
+        return "—";
+      }
 
       const current = Number(
         job.overall_progress_current
@@ -12575,8 +12718,12 @@ def index() -> str:
     }
 
     function renderJob(job, isHidden=false) {
+      const cancellation = job.result?.import_cancellation;
+      const retainedCancellation = cancellation?.outcome === "retained";
       const state =
-        job.stage === "cancelled"
+        retainedCancellation
+        ? bk0511ImportLabel("Abgebrochen, Kopien zur Prüfung behalten", "Cancelled, copies kept for review")
+        : job.stage === "cancelled"
         ? "Abgebrochen"
         : (
           stateLabels[job.state]
@@ -12593,6 +12740,9 @@ def index() -> str:
         stageProgressPercent(job);
       const stageCode = String(job.stage_progress_stage || job.stage || "starting");
       const stageLabel = window.BibliothekarI18n?.t?.(stageLabels[stageCode] || stateLabels[stageCode] || stageCode) ?? stageCode;
+      const copyCount = job.stage_progress_total > 0
+        ? Number(job.stage_progress_current || 0) + " / " + Number(job.stage_progress_total)
+        : "—";
       const cancelAgeMs = job.cancel_requested_at
         ? Date.now() - backendTimestampMs(job.cancel_requested_at) : 0;
       const mayForceCancel = Boolean(
@@ -12622,7 +12772,9 @@ def index() -> str:
         ?? null;
 
       const error =
-        job.error_message
+        retainedCancellation
+        ? `<div class="message">${escapeHtml(importUiText(cancellation.reason))}</div>`
+        : job.error_message
         ? `
           <div class="message error-text">
             ${escapeHtml(importUiText(job.error_message))}
@@ -12660,16 +12812,21 @@ def index() -> str:
         : "";
 
       const thumbnail = job.operation === "folder_import"
-        ? `<div class="bk-job-thumb"><img src="/api/jobs/${encodeURIComponent(jobId)}/thumbnail" alt="" loading="lazy" onerror="this.remove();this.parentElement.textContent='▣'"></div>`
+        ? `<div class="bk-job-thumb"><img src="/api/jobs/${encodeURIComponent(jobId)}/thumbnail" alt="" loading="lazy" onerror="this.parentElement.textContent='▣'"></div>`
         : `<div class="bk-job-thumb" aria-hidden="true">▣</div>`;
 
       const cancellable =
         job.operation === "folder_import"
-        && (job.state === "queued" || activeStates.has(job.state));
+        && (job.state === "queued" || activeStates.has(job.state))
+        && stageCode !== "workspace_verification" && stageCode !== "completed";
       const removableInterrupted =
         job.operation === "folder_import"
         && job.kind === "sd_import"
         && (job.state === "interrupted" || job.state === "failed");
+      const cleanupAvailable = removableInterrupted && !job.import_recovery_available && !job.import_discard_blocked;
+      const dismissAction = (job.state === "failed" || job.state === "interrupted") && !cleanupAvailable
+        ? `<button type="button" class="secondary" data-history-dismiss="${escapeHtml(jobId)}">${bk0511ImportLabel("Aus Verlauf entfernen", "Remove from history")}</button>`
+        : "";
       const completedBackup =
         job.operation === "folder_import"
         && job.kind === "sd_import"
@@ -12685,7 +12842,9 @@ def index() -> str:
             ${removableInterrupted
               ? (job.import_recovery_available
                 ? `<button type="button" data-review-import="${escapeHtml(jobId)}">Import prüfen und fortsetzen</button><button type="button" data-retain-import="${escapeHtml(jobId)}">Staging behalten und Auftrag schließen</button>`
-                : `<button class="danger" type="button" data-discard-import="${escapeHtml(jobId)}">Import entfernen</button>`)
+                : job.import_discard_blocked
+                  ? `<span class="muted">${document.documentElement.lang === "de" ? "Importdaten bleiben zur Prüfung erhalten." : "Import data is retained for review."}</span>`
+                  : `<button class="danger" type="button" data-discard-import="${escapeHtml(jobId)}">Import entfernen</button>`)
               : ""}
             ${completedBackup
               ? `<button class="danger" type="button"
@@ -12721,7 +12880,9 @@ def index() -> str:
               <div class="progress-row">
                 <div class="progress-caption">
                   <span>Aktuelle Phase</span>
-                  <span class="bk-stage-value">${stagePercent} %</span>
+                  ${stageCode === "duplicate_check"
+                    ? `<span class="bk-stage-value">${copyCount}</span>`
+                    : `<span class="bk-stage-value">${stagePercent} %</span>`}
                 </div>
                 <div class="progress stage-progress" role="progressbar"
                   aria-label="${escapeHtml(stageLabel)}" aria-valuenow="${stagePercent}" aria-valuemin="0" aria-valuemax="100">
@@ -12792,14 +12953,15 @@ def index() -> str:
       const isDone = job.state === "completed";
       const isActive = activeStates.has(job.state);
       const expanded = openHistoryIds.has(jobId);
+      const activeLabel = stageLabels[stageCode] ? stageLabel : (window.BibliothekarI18n?.t?.(state) ?? state);
       const progressLabel = isDone
         ? `${bk0511ImportLabel("Abgeschlossen","Completed")} · ${fileCount ?? "–"} ${bk0511ImportLabel("Dateien","files")}`
-        : (isActive ? `${escapeHtml(window.BibliothekarI18n?.t?.(state) ?? state)} · ${percent}% · ${escapeHtml(remaining)}` : escapeHtml(state));
+        : (isActive ? `${escapeHtml(activeLabel)} · ${percent}%${remaining === "—" ? "" : " · " + escapeHtml(remaining)}` : escapeHtml(state));
       const actionMarkup = isHidden
         ? `<button type="button" class="secondary" data-history-unhide="${escapeHtml(jobId)}">Wieder einblenden</button>`
         : (isDone
           ? `${completedBackup ? backupActions : ""}<button type="button" class="secondary" data-history-hide="${escapeHtml(jobId)}">Ausblenden</button>`
-          : backupActions);
+          : `${backupActions}${dismissAction}`);
       return `
         <article class="bk-history-row" data-history-row="${escapeHtml(jobId)}">
           <div class="bk-history-strip">
@@ -13013,6 +13175,7 @@ def index() -> str:
     }
 
     function updateDriveControls() {
+      if (!sourceHelperEnabled) return;
       const device = currentExternalDevice();
       const verifiedReadOnly = Boolean(device?.mounted && device?.read_only);
       deviceMountButton.disabled = !device || Boolean(device.mounted);
@@ -13036,6 +13199,7 @@ def index() -> str:
     }
 
     async function loadSourceDevices() {
+      if (!sourceHelperEnabled) return;
       try {
         const response = await fetch("/api/source-devices", {cache:"no-store"});
         const data = await response.json();
@@ -13111,6 +13275,7 @@ def index() -> str:
     let sdSummaryRequest = 0;
     let sdSourceSummary = null;
     async function updateSdSourceDetail() {
+      if (!sourceHelperEnabled) return;
       const device = selectedSdDevice;
       sdSourceSummary = null;
       const requestId = ++sdSummaryRequest;
@@ -13120,7 +13285,7 @@ def index() -> str:
       }
       sdSourceDetail.textContent = "Karteninhalt wird geprüft …";
       try {
-        const params = new URLSearchParams({root_key:"removable", relative_path:device.device_id});
+        const params = new URLSearchParams({root_key:"removable", relative_path:device.device_id, sd_card:"true"});
         const response = await fetch("/api/source-folder-summary?" + params, {cache:"no-store"});
         const source = await response.json();
         if (!response.ok) throw new Error(source.detail || "Karteninhalt konnte nicht geprüft werden.");
@@ -13217,7 +13382,7 @@ def index() -> str:
       folderImportButton.disabled = false;
       folderSourceDetail.textContent = "Ausgewählten Ordner prüfen …";
       try {
-        const params = new URLSearchParams({root_key:rootKey, relative_path:relativePath});
+        const params = new URLSearchParams({root_key:rootKey, relative_path:relativePath, preview:"true"});
         const response = await fetch("/api/source-folder-summary?" + params, {cache:"no-store"});
         const source = await response.json();
         if (!response.ok) throw new Error(source.detail || "Ordner konnte nicht geprüft werden.");
@@ -13345,6 +13510,38 @@ def index() -> str:
           }catch(error){showError(error);button.disabled = false;}
         });
       }
+      for (const button of host.querySelectorAll("[data-history-dismiss]")) {
+        button.addEventListener("click", async () => {
+          const id = button.dataset.historyDismiss;
+          button.disabled = true;
+          try {
+            const confirmed = await window.BibliothekarI18n.confirmAsync(bk0511ImportLabel(
+              "Diesen Import dauerhaft aus dem Verlauf entfernen? Arbeitskopien und Protokolle bleiben erhalten.",
+              "Permanently remove this import from history? Working copies and logs will be kept."
+            ));
+            if (!confirmed) return;
+            const response = await fetch(`/api/import-history/${encodeURIComponent(id)}`, {method:"DELETE"});
+            if (!response.ok) {
+              const result = await response.json();
+              throw new Error(importUiText(result.detail || "Import konnte nicht entfernt werden."));
+            }
+            openHistoryIds.delete(id);
+            ++importHistoryRequestId;
+            if (jobHistoryJobs.some(job => String(job.id) === id)) {
+              jobHistoryJobs = jobHistoryJobs.filter(job => String(job.id) !== id);
+              jobHistoryTotal = Math.max(0, jobHistoryTotal - 1);
+            }
+            renderJobHistory(openJobDetailKeys());
+            noticeElement.classList.remove("error-text");
+            noticeElement.textContent = bk0511ImportLabel("Import aus dem Verlauf entfernt.", "Import removed from history.");
+            await loadJobs();
+          } catch (error) {
+            showError(error);
+          } finally {
+            button.disabled = false;
+          }
+        });
+      }
       for (const button of host.querySelectorAll("[data-cancel-import]")) {
         button.addEventListener("click", async () => {
           const jobId = String(button.dataset.cancelImport || "");
@@ -13359,8 +13556,7 @@ def index() -> str:
             if (!response.ok) {
               throw new Error(data.detail || "Import konnte nicht abgebrochen werden.");
             }
-            noticeElement.classList.remove("error-text");
-            noticeElement.textContent = data.message || "Abbruch wurde angefordert.";
+            showImportCancellationRequest(jobId, data);
             await loadJobs();
           } catch (error) {
             showError(error);
@@ -13471,19 +13667,20 @@ def index() -> str:
     }
 
     async function requestHistoryPages(hidden, count) {
-      let offset = 0, total = 0, jobs = [];
+      let offset = 0, total = 0, jobs = [], recentCleaned = null;
       do {
         const limit = Math.min(50, count - offset);
         const response = await fetch("/api/import-history?hidden=" + String(hidden)
           + "&limit=" + limit + "&offset=" + offset, {cache:"no-store"});
         if(!response.ok)throw new Error("Importverlauf konnte nicht geladen werden.");
         const part = await response.json();
+        if (offset === 0) recentCleaned = part.recent_cleaned_import || null;
         total = Number(part.total || 0);
         jobs.push(...(part.jobs || []));
         if(!part.jobs?.length || jobs.length >= total) break;
         offset = jobs.length;
       } while (offset < count);
-      return {jobs,total};
+      return {jobs,total,recentCleaned};
     }
 
     async function loadHiddenHistory() {
@@ -13497,6 +13694,36 @@ def index() -> str:
       renderHiddenHistory();
     }
 
+    function showImportActionNotice(message = "", temporary = true) {
+      const notice = document.getElementById("import-action-notice");
+      clearTimeout(importActionNoticeTimer);
+      notice.hidden = !message;
+      notice.textContent = message;
+      if (message && temporary) importActionNoticeTimer = setTimeout(showImportActionNotice, 10000);
+    }
+
+    function showImportCancellationRequest(jobId, data) {
+      pendingImportCancellation = data.accepted && !data.cancelled ? jobId : null;
+      showImportActionNotice(
+        importUiText(data.message || "Abbruch wurde angefordert."),
+        pendingImportCancellation === null
+      );
+    }
+
+    function updateImportCancellationNotice(cleaned, jobs) {
+      if (pendingImportCancellation === null) return;
+      if (cleaned && String(cleaned.id) === pendingImportCancellation) {
+        pendingImportCancellation = null;
+        showImportActionNotice(
+          bk0511ImportLabel("Abgebrochen und bereinigt", "Cancelled and cleaned up")
+          + (cleaned.source_volume_label ? " · " + cleaned.source_volume_label : "")
+        );
+      } else if (jobs.some(job => String(job.id) === pendingImportCancellation && !activeStates.has(job.state))) {
+        pendingImportCancellation = null;
+        showImportActionNotice();
+      }
+    }
+
     async function requestForcedImportCancel(jobId) {
       const response = await fetch(
         `/api/jobs/${encodeURIComponent(jobId)}/cancel?force=true`,
@@ -13504,8 +13731,7 @@ def index() -> str:
       );
       const data = await response.json();
       if(!response.ok) throw new Error(data.detail || "Eskalierter Abbruch fehlgeschlagen.");
-      noticeElement.classList.remove("error-text");
-      noticeElement.textContent = data.message || "Erzwungener Abbruch angefordert.";
+      showImportCancellationRequest(jobId, data);
       await loadJobs();
     }
 
@@ -13534,6 +13760,7 @@ def index() -> str:
       jobHistoryJobs = data.jobs || [];
       jobHistoryTotal = Number(data.total || 0);
       hiddenHistoryTotal = hiddenCount;
+      updateImportCancellationNotice(data.recentCleaned, jobHistoryJobs);
       for(const job of jobHistoryJobs) {
         const id = String(job.id);
         const old = previous.get(id);
@@ -13596,7 +13823,7 @@ def index() -> str:
       }
     }
 
-    sdMountButton.addEventListener("click", async () => {
+    if (sdMountButton) sdMountButton.addEventListener("click", async () => {
       if (!selectedSdDevice) return;
       sdMountButton.disabled = true;
       try {
@@ -13606,7 +13833,7 @@ def index() -> str:
       } catch (error) { showError(error); }
     });
 
-    sdUnmountButton.addEventListener("click", async () => {
+    if (sdUnmountButton) sdUnmountButton.addEventListener("click", async () => {
       if (!selectedSdDevice) return;
       sdUnmountButton.disabled = true;
       try { await unmountDevice(selectedSdDevice.device_path); noticeElement.textContent = "SD-Karte wurde sicher ausgeworfen."; }
@@ -13627,15 +13854,15 @@ def index() -> str:
       if (verify && !(await confirmSdIntegrity())) return;
       await startFolderImportSelection("removable", device.device_id, device.label || device.model || "SD Card", "sd_card", verify);
     }
-    sdImportButton.addEventListener("click", () => requestSdBackup());
+    if (sdImportButton) sdImportButton.addEventListener("click", () => requestSdBackup());
 
-    deviceSelect.addEventListener("change", () => {
+    if (deviceSelect) deviceSelect.addEventListener("change", () => {
       driveFolderBrowser.hidden = true;
       driveFolderBoundary = null;
       updateDriveControls();
     });
 
-    deviceMountButton.addEventListener("click", async () => {
+    if (deviceMountButton) deviceMountButton.addEventListener("click", async () => {
       if (!deviceSelect.value) return;
       const selectedPath = deviceSelect.value;
       deviceMountButton.disabled = true;
@@ -13647,7 +13874,7 @@ def index() -> str:
       } catch (error) { showError(error); }
     });
 
-    deviceUnmountButton.addEventListener("click", async () => {
+    if (deviceUnmountButton) deviceUnmountButton.addEventListener("click", async () => {
       const device = currentExternalDevice();
       if (!device?.mounted) return;
       deviceUnmountButton.disabled = true;
@@ -13659,7 +13886,7 @@ def index() -> str:
       } catch (error) { showError(error); }
     });
 
-    deviceImportButton.addEventListener("click", async () => {
+    if (deviceImportButton) deviceImportButton.addEventListener("click", async () => {
       const device = currentExternalDevice();
       if (!device?.mounted || !device?.read_only || !device.device_id) {
         showError(new Error("Bitte das externe Laufwerk zuerst ausschließlich lesend einbinden."));
@@ -13673,7 +13900,7 @@ def index() -> str:
       );
     });
 
-    deviceFolderButton.addEventListener("click", async () => {
+    if (deviceFolderButton) deviceFolderButton.addEventListener("click", async () => {
       const device = currentExternalDevice();
       if (!device?.mounted || !device?.read_only || !device.device_id) {
         showError(new Error("Bitte das externe Laufwerk zuerst ausschließlich lesend einbinden."));
@@ -13689,13 +13916,13 @@ def index() -> str:
       }
     });
 
-    driveFolderUpButton.addEventListener("click", () => {
+    if (driveFolderUpButton) driveFolderUpButton.addEventListener("click", () => {
       if (driveFolderParent !== null) {
         loadDriveFolderBrowser(driveFolderParent).catch(showError);
       }
     });
 
-    driveFolderImportButton.addEventListener("click", async () => {
+    if (driveFolderImportButton) driveFolderImportButton.addEventListener("click", async () => {
       const device = currentExternalDevice();
       if (!device?.mounted || !device?.read_only || !driveFolderPathValue) {
         showError(new Error("Bitte zuerst einen Ordner im eingebundenen Laufwerk auswählen."));
@@ -13710,7 +13937,7 @@ def index() -> str:
       );
     });
 
-    folderRootSelect.addEventListener("change", () => loadFolderBrowser(folderRootSelect.value, ".").catch(showError));
+    if (folderRootSelect) folderRootSelect.addEventListener("change", () => loadFolderBrowser(folderRootSelect.value, ".").catch(showError));
     folderUpButton.addEventListener("click", () => {
       if (currentFolderParent !== null) loadFolderBrowser(currentFolderRoot, currentFolderParent).catch(showError);
     });
@@ -13728,9 +13955,11 @@ def index() -> str:
       bytes[8] = (bytes[8] & 63) | 128;
       return Array.from(bytes, value => value.toString(16).padStart(2, "0")).join("");
     }
-    async function followSdRecheck(taskId, device) {
+    async function followSdRecheck(taskId, device, initiatedHere = false) {
       if (sdRecheckTasks.get(device) === taskId) return;
       sdRecheckTasks.set(device, taskId);
+      let progressMessage;
+      let observedActive = false;
       const poll = async () => {
         try {
           const response = await fetch("/api/sd-rechecks/" + encodeURIComponent(taskId));
@@ -13743,16 +13972,32 @@ def index() -> str:
           const task = await response.json();
           const active = !["completed","failed","interrupted"].includes(task.state);
           const percent = task.progress_total ? Math.round(100 * task.progress_current / task.progress_total) : 0;
-          noticeElement.classList.toggle("error-text", task.state === "failed" || task.state === "interrupted");
-          noticeElement.textContent = importUiText(task.error_message || task.progress_message || "SD-Sicherung wird geprüft.")
-            + (active ? " · " + percent + "%" : "");
-          if (active) { setTimeout(poll, 2000); return; }
+          const pendingMessage = sourceHelperEnabled ? "SD-Sicherung wird geprüft." : "Quellprüfung läuft.";
+          const message = importUiText(task.error_message || task.progress_message || pendingMessage);
+          if (active) {
+            observedActive = true;
+            noticeElement.classList.remove("error-text");
+            progressMessage = message + " · " + percent + "%";
+            noticeElement.textContent = progressMessage;
+            setTimeout(poll, 2000);
+            return;
+          }
+          if (task.state !== "completed" && task.stage !== "cancelled") {
+            noticeElement.classList.add("error-text");
+            noticeElement.textContent = message;
+          } else {
+            if (noticeElement.textContent === progressMessage) noticeElement.textContent = "";
+            if (initiatedHere || (observedActive && task.result?.status === "already_backed_up")) {
+              showImportActionNotice(message);
+            }
+          }
           sdRecheckTasks.delete(device);
           if (localStorage.getItem(sdRecheckKey(device)) === taskId) localStorage.removeItem(sdRecheckKey(device));
           await loadJobs();
           await loadSourceDevices();
         } catch (error) {
-          noticeElement.textContent = bk0511ImportLabel("Prüfstatus vorübergehend nicht erreichbar; Serverauftrag bleibt bestehen.", "Check status temporarily unavailable; the server task is retained.");
+          progressMessage = bk0511ImportLabel("Prüfstatus vorübergehend nicht erreichbar; Serverauftrag bleibt bestehen.", "Check status temporarily unavailable; the server task is retained.");
+          noticeElement.textContent = progressMessage;
           setTimeout(poll, 4000);
         }
       };
@@ -13760,7 +14005,11 @@ def index() -> str:
     }
     function resumeSdRechecks() {
       for (const key of Object.keys(localStorage)) {
-        if (key.startsWith("bk-sd-recheck:")) followSdRecheck(localStorage.getItem(key), key.slice("bk-sd-recheck:".length));
+        if (!key.startsWith("bk-sd-recheck:")) continue;
+        const source = key.slice("bk-sd-recheck:".length);
+        if (sourceHelperEnabled || /^(nas|saved):/.test(source)) {
+          followSdRecheck(localStorage.getItem(key), source);
+        }
       }
     }
 
@@ -13771,10 +14020,13 @@ def index() -> str:
         return;
       }
 
+      if (pendingImportCancellation === null) showImportActionNotice();
       folderImportButton.disabled = true;
-      sdImportButton.disabled = true;
-      deviceImportButton.disabled = true;
-      driveFolderImportButton.disabled = true;
+      if (sourceHelperEnabled) {
+        sdImportButton.disabled = true;
+        deviceImportButton.disabled = true;
+        driveFolderImportButton.disabled = true;
+      }
       noticeElement.classList.remove("error-text");
       noticeElement.classList.add("bk-loading-status");
       noticeElement.textContent = confirmReimport ? bk0511ImportLabel("Sicherungen werden geprüft …", "Checking existing backups …") : "Ordnerimport wird angelegt …";
@@ -13812,7 +14064,7 @@ def index() -> str:
         if (data.status === "sd_check") {
           localStorage.setItem(key, data.task_id);
           window.dispatchEvent(new Event("bk-activity-refresh"));
-          followSdRecheck(data.task_id, sourceKey);
+          followSdRecheck(data.task_id, sourceKey, true);
           return;
         }
         if (data.status === "import_running") localStorage.removeItem(key);
@@ -13826,7 +14078,8 @@ def index() -> str:
           if (await confirmSdIntegrity()) await startFolderImportSelection(rootKey, relativePath, displayName, sourceMode, true);
           return;
         }
-        noticeElement.textContent = "Ordnerimport wurde angenommen.";
+        noticeElement.textContent = "";
+        showImportActionNotice(importUiText("Ordnerimport wurde angenommen."));
         await loadJobs();
       } catch (error) {
         noticeElement.textContent = error.message;
@@ -13867,7 +14120,21 @@ def index() -> str:
   </script>
 </body>
 </html>
-""", active_area="import")
+"""
+    if not SOURCE_HELPER_ENABLED:
+        html = re.sub(r"<!-- helper-controls -->.*?<!-- /helper-controls -->", "", html, flags=re.S)
+        html = html.replace('data-source-pane="folder" hidden', 'data-source-pane="folder"')
+        html = html.replace(
+            "Wähle SD-Karte, externes Laufwerk oder einen Ordner.",
+            "Wähle einen Ordner auf dem NAS oder eine vorhandene Sicherung.",
+        ).replace(
+            "Wähle einen einzelnen Ordner auf dem NAS oder auf einem bereits\n"
+            "              eingebundenen Wechselmedium.",
+            "Wähle einen einzelnen Ordner auf dem NAS oder in einer vorhandenen Sicherung.",
+        )
+    html = html.replace("__SOURCE_HELPER_ENABLED__", json.dumps(SOURCE_HELPER_ENABLED))
+    html = html.replace("<!-- saved-source-option -->", '<option value="saved">Vorhandene Sicherungen</option>' if IMPORT_ROOT.is_dir() else "")
+    return apply_shell(html, active_area="import")
 
 
 @app.get(
@@ -14460,6 +14727,10 @@ async def adoption_access_middleware(request: Request, call_next):
     from app.legacy_adoption_paths import AdoptionError
 
     path = request.url.path
+    if path == "/api/settings/appdata-restore" and request.method in {"GET", "POST"}:
+        # The recovery handler checks pending setup/adoption under storage locks.
+        # Let it diagnose a copied registry before normal request admission.
+        return await call_next(request)
     read = request.method in {"GET", "HEAD", "OPTIONS"}
     if read and (path.startswith("/assets/") or path in {
         "/healthz", "/api/health", "/manifest.webmanifest", "/favicon.ico",
@@ -14475,13 +14746,14 @@ async def adoption_access_middleware(request: Request, call_next):
     }
     later_entry = request.query_params.get("mode") == "library" and (start or source_entry)
     eligibility = (method, path) == ("GET", "/api/legacy-adoption/eligibility")
-    exclusive = start or decision or (method, path) in {
-        ("POST", "/api/libraries"), ("POST", "/api/setup/preferences/continue"),
-    }
+    create_library = (method, path) == ("POST", "/api/libraries")
+    exclusive = start or decision or create_library or (method, path) == ("POST", "/api/setup/preferences/continue")
     try:
         # Deferred startup briefly takes this lock while checking whether
-        # setup is still active. Let the user's explicit decision wait for it.
-        access = adoption_access(REGISTRY_DATABASE_FILE, exclusive=exclusive, wait_seconds=2 if decision else 0)
+        # setup is still active. Let explicit setup and library creation wait
+        # briefly for that reader before attempting their exclusive checks.
+        access = adoption_access(REGISTRY_DATABASE_FILE, exclusive=exclusive,
+                                 wait_seconds=2 if decision or create_library else 0)
         async with contextmanager_in_threadpool(access) as active:
             setup = pending_initial_setup(REGISTRY_DATABASE_FILE)
             request.state.initial_setup = setup

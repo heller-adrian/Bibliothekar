@@ -34,7 +34,8 @@ def test_0220_workspace_groups_captures_and_events():
     assert 'href="/events" class="active"' in events
 
 
-def test_0220_import_source_picker_keeps_all_paths():
+def test_0220_import_source_picker_keeps_all_paths(monkeypatch):
+    monkeypatch.setattr(main, 'SOURCE_HELPER_ENABLED', True)
     html = main.index()
     assert 'data-source-mode="sd"' in html
     assert 'data-source-mode="drive"' in html

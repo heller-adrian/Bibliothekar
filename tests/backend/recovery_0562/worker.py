@@ -1,13 +1,14 @@
 """External SIGKILL probe; repository sources are imported read-only."""
 from guards import *
-import asyncio, hashlib, importlib, signal, traceback, time
+import asyncio, hashlib, importlib, signal, subprocess, traceback, time
 
 case=Path(sys.argv[1]);action=sys.argv[2];boundary=sys.argv[3];control=Path(sys.argv[4])
 # These are generated test paths, never persisted project configuration.
+workspace_path = Path(os.environ.get('AUDIT_DISCARD_WORKSPACE', case / 'workspace'))
 for key,value in {
- 'KAMERA_CONFIG':case/'settings.json','KAMERA_WORKSPACE':case/'workspace',
+ 'KAMERA_CONFIG':case/'settings.json','KAMERA_WORKSPACE':workspace_path,
  'KAMERA_DATABASE_DIR':case,'KAMERA_REGISTRY_DATABASE':case/'registry.sqlite3',
- 'KAMERA_LOG_DIR':case/'logs','KAMERA_POOL_PROBE':case/'workspace',
+ 'KAMERA_LOG_DIR':case/'logs','KAMERA_POOL_PROBE':workspace_path,
  'KAMERA_ARCHIVE_ROOT':case/'archive','KAMERA_IMPORT_ROOT':case/'card',
  'KAMERA_REMOVABLE_ROOT':case/'removable','KAMERA_NAS_SOURCE_ROOT':case/'nas',
  'KAMERA_REMOVABLE_MOUNT_ROOT':case/'removable','KAMERA_DEVICE_NODE_ROOT':case/'devices',
@@ -15,13 +16,20 @@ for key,value in {
 
 # Existing fixture locations become environment values before app import.
 # No project configuration or recovery function is replaced for startup.
+fixture_kind = boundary if action == 'seed' else None
 if (case/'case.json').exists():
     locations=json.loads((case/'case.json').read_text())
+    fixture_kind = locations['kind']
     database_parent=Path(locations['db']).parent
     os.environ['KAMERA_DATABASE_DIR']=str(database_parent)
     os.environ['KAMERA_WORKSPACE']=locations['workspace']
     os.environ['KAMERA_REGISTRY_DATABASE']=str(locations.get('registry',database_parent/'registry.sqlite3'))
     os.environ['KAMERA_CONFIG']=str(locations.get('config',database_parent/'settings.json'))
+
+# These fixtures queue approved SD imports. Use the enabled profile for
+# execution and every restart, while keeping the simulated source in scratch.
+if fixture_kind in {'import', 'multi', 'claims'}:
+    os.environ['KAMERA_SOURCE_HELPER_ENABLED'] = 'false' if os.environ.get('AUDIT_IMPORT_PROFILE') == 'nas-only' else 'true'
 
 from app import main
 from app.database import initialize_database,database_connection,create_job,claim_next_job,get_job
@@ -30,7 +38,7 @@ from app.library_context import resolve_library_context
 from app.storage_config import storage_paths
 from app.workspace_layout import ensure_workspace_layout
 
-DB=case/'kamera.sqlite3';REG=case/'registry.sqlite3';WS=case/'workspace'
+DB=case/'kamera.sqlite3';REG=case/'registry.sqlite3';WS=workspace_path
 counts={}
 
 def stop(label, *, details=None):
@@ -187,7 +195,8 @@ def seed(kind):
                 with p.open('ab') as f:f.write(b'AUDIT-SYNTHETIC-PADDING'*150000)
             data['expected'][p.name]=hashlib.sha256(p.read_bytes()).hexdigest()
         data['databases']=[str(DB)]+second_libraries(2 if kind in {'multi','claims'} else 0)
-        create_job(DB,job_id='J',kind='sd_import',trigger_type='approved_sd',operation='folder_import',source_path=str(case/'card'))
+        trigger = 'manual' if os.environ.get('AUDIT_IMPORT_PROFILE', '').startswith('nas-') else 'approved_sd'
+        create_job(DB,job_id='J',kind='sd_import',trigger_type=trigger,operation='folder_import',source_path=str(case/'card'))
         data['source']=str(case/'card')
         if kind=='claims':
             from tests.backend.test_0311_global_stock import _preview
@@ -547,7 +556,11 @@ try:
         data=json.loads((case/'case.json').read_text());configure_fixture(data);instrument(data['kind'])
         if boundary.startswith('r1.') or action in {'r1_conflict','r1_owned'}:r1_instrument()
         if boundary in {'import.copy_chunk','import.hash_chunk','import.in_tx','restore.db1'}:sys.settrace(trace_probe)
-        if action=='startup':result=startup()
+        if action=='startup':
+            if boundary=='discard.refusal-receipt':
+                from app import root_operations as ro
+                hook(ro,'_write',boundary,predicate=lambda p,*a,**k: p.name.startswith('import-cleanup-refused-'))
+            result=startup()
         elif action=='fence_probe':
             # No media mutation and no SQL row change: prove that the real
             # admission/authorizer rejects the threatened resource in a fresh
@@ -589,6 +602,156 @@ try:
             from app.metadata_correction import get_metadata_correction
             result=main._sync_completed_library_metadata_correction(resolve_library_context(REG,'main'),get_metadata_correction(DB,data['task']))
         elif action=='discard':result=main._discard_terminal_import_job('J')
+        elif action=='discard_request':
+            from fastapi import HTTPException
+            try:
+                result=main.api_discard_terminal_import('J')
+            except HTTPException as error:
+                result={'status_code':error.status_code,'detail':error.detail}
+        elif action=='discard_history':result=main.api_import_history()
+        elif action=='cancel_during_copy':
+            from app import folder_import, import_cancellation
+            from app.folder_import import ImportCancelled
+            source = case / 'card'
+            staging = storage_paths(WS)['backup_root'] / '.incoming' / 'J'
+            original_copy = folder_import.copy_and_verify
+
+            def cancel_after_partial_copy(source, destination, entries, **kwargs):
+                check = kwargs['cancellation_callback']
+                first = destination / entries[0]['relative_path']
+
+                def stop_copy():
+                    if first.is_file() and 0 < first.stat().st_size < entries[0]['size_bytes']:
+                        (control / 'partial.json').write_text(json.dumps({
+                            'files': sorted(item['relative_path'] for item in entries),
+                            'bytes': first.stat().st_size,
+                            'size': entries[0]['size_bytes'],
+                        }))
+                        main._request_import_cancel('J')
+                    check()
+
+                kwargs['cancellation_callback'] = stop_copy
+                try:
+                    return original_copy(source, destination, entries, **kwargs)
+                except ImportCancelled:
+                    if boundary == 'cancel.fat_missing':
+                        if os.path.ismount(source):
+                            subprocess.run(['sudo', 'umount', str(source)], check=True)
+                        else:
+                            source.rename(source.with_name('offline-card'))
+                    if boundary == 'cancel.foreign_staging':
+                        (staging / 'foreign.JPG').write_bytes(b'foreign')
+                    raise
+
+            folder_import.copy_and_verify = cancel_after_partial_copy
+            if boundary == 'cancel.after_cleanup_unlink':
+                remove = import_cancellation._remove_proven_copies
+                def interrupt_cleanup(stage, intent, check_roots, *args):
+                    count = 0
+                    def check():
+                        nonlocal count
+                        check_roots()
+                        count += 1
+                        if count == 2:
+                            stop(boundary)
+                    return remove(stage, intent, check, *args)
+                import_cancellation._remove_proven_copies = interrupt_cleanup
+            operate(data['kind'])
+            result = get_job(DB, 'J')
+        elif action=='cancel_during_source_manifest':
+            if boundary=='cancel.terminal_record':
+                hook(main,'_clear_import_cancel',boundary,when='before')
+            elif boundary=='cancel.legacy_retain':
+                from app import import_cancellation
+                def retain_as_old_release(database, job_id, *_, **_options):
+                    import_cancellation.mark_cancelled(database, job_id)
+                import_cancellation.discard = retain_as_old_release
+            from app import folder_import
+            source_manifest=folder_import.source_manifest
+            def cancel_manifest(*args, **kwargs):
+                main._request_import_cancel('J')
+                return source_manifest(*args, **kwargs)
+            folder_import.source_manifest=cancel_manifest
+            operate(data['kind'])
+            result=get_job(DB, 'J')
+        elif action=='cancel_after_import_metadata':
+            persist=main.store_metadata_analysis
+            def cancel_after_persist(*args, **kwargs):
+                result=persist(*args, **kwargs)
+                if boundary == 'cancel.foreign_copy':
+                    stage = storage_paths(WS)['backup_root'] / '.incoming' / 'J' / 'Original'
+                    staged_file = next(p for p in stage.rglob('*') if p.is_file())
+                    replacement = stage / 'foreign-replacement'
+                    replacement.write_bytes(staged_file.read_bytes())
+                    replacement.replace(staged_file)
+                elif boundary == 'cancel.missing_source':
+                    original = next(p for p in (case/'card').rglob('*') if p.is_file())
+                    original.rename(original.with_suffix('.retained-by-test'))
+                main._request_import_cancel('J')
+                return result
+            main.store_metadata_analysis=cancel_after_persist
+            if boundary == 'cancel.cleanup_progress':
+                from app import import_cancellation
+                remove = import_cancellation._remove_proven_copies
+                def stop_after_first_unlink(stage, intent, check_roots, *args):
+                    count = 0
+                    def check():
+                        nonlocal count
+                        check_roots()
+                        count += 1
+                        if count == 2:
+                            stop(boundary)
+                    return remove(stage, intent, check, *args)
+                import_cancellation._remove_proven_copies = stop_after_first_unlink
+            operate(data['kind'])
+            result=get_job(DB, 'J')
+        elif action=='adoption_blockers':
+            from app.legacy_adoption_mode import later_adoption_blockers
+            result=later_adoption_blockers(resolve_library_context(REG,'main'))
+        elif action=='cancel_during_import_publication':
+            from app import folder_import
+            from app import import_cancellation
+            publish=folder_import.publish_import_file
+            def cancel_after_first_publish(*args, **kwargs):
+                result=publish(*args, **kwargs)
+                main._request_import_cancel('J')
+                return result
+            folder_import.publish_import_file=cancel_after_first_publish
+            prepare = import_cancellation.prepare
+            def save_move_evidence(database, registry, workspace, logs, job_id, *args):
+                result = prepare(database, registry, workspace, logs, job_id, *args)
+                (control/'cancelled-moves.json').write_bytes((result[0]/'move-journal.json').read_bytes())
+                return result
+            import_cancellation.prepare = save_move_evidence
+            operate(data['kind'])
+            result=get_job(DB, 'J')
+        elif action=='cancel_after_import_publication':
+            from app import folder_import
+            move=folder_import.move_import_into_workspace
+            def cancel_after_move(*args, **kwargs):
+                result=move(*args, **kwargs)
+                main._request_import_cancel('J')
+                return result
+            folder_import.move_import_into_workspace=cancel_after_move
+            operate(data['kind'])
+            result=get_job(DB, 'J')
+        elif action=='repeat_import':
+            create_job(DB,job_id='J2',kind='sd_import',trigger_type='approved_sd',operation='folder_import',source_path=str(case/'card'))
+            operate(data['kind'])
+            result=get_job(DB, 'J2')
+        elif action=='discard_legacy_refusal':
+            from app import import_cleanup, root_operations as ro
+            def legacy_refusal(job_id):
+                staging=storage_paths(WS)['backup_root']/'.incoming'/job_id
+                assert import_cleanup.discard_blocker(DB,staging,case/'logs/backups'/job_id,job_id)=='retained_staging'
+                raise ValueError('import_recovery_required: legacy refusal')
+            legacy_refusal.__module__=main.__name__
+            legacy_refusal.__qualname__='_discard_terminal_import_job'
+            legacy=ro.protect(kind='import_cleanup',context_provider=lambda _: main._root_request_context())(legacy_refusal)
+            result=legacy('J')
+        elif action=='discard_interrupted':
+            hook(main,'_clear_import_cancel','discard.before-catalogue',when='before')
+            result=main._discard_terminal_import_job('J')
         elif action=='manual_recover':
             from app.sort_apply import mark_incomplete_sort_runs_interrupted,recover_interrupted_sort_runs
             mark_incomplete_sort_runs_interrupted(DB);result=recover_interrupted_sort_runs(DB)

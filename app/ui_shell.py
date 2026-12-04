@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from html import escape
 import re
+from app import __version__
 from app.library_runtime import get_current_library
 from app.ui_i18n import I18N_UI_JS
 
@@ -4672,6 +4673,112 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
     document.getElementById(id)?.showModal?.();
   }
 
+  const archiveScanButton = document.getElementById("bk-archive-scan-start");
+  const archiveScanCancel = document.getElementById("bk-archive-scan-cancel");
+  const archiveScanProgress = document.getElementById("bk-archive-scan-progress");
+  const archiveScanState = document.getElementById("bk-archive-scan-state");
+  const archiveScanLast = document.getElementById("bk-archive-scan-last");
+  const archiveScanResult = document.getElementById("bk-archive-scan-result");
+  const archiveScanDialog = document.getElementById("bk-settings-dialog");
+  let archiveScanTimer;
+  let archiveScanRequest = 0;
+  let archiveScanId;
+  const archiveScanActive = new Set(["queued", "running", "interrupted", "cancelling"]);
+  function archiveScanText(de, en) {
+    return document.documentElement.dataset.bkLocale === "de" ? de : en;
+  }
+  const archiveScanKinds = {
+    added: ["Neu", "New"], missing: ["Fehlend", "Missing"],
+    moved: ["Verschoben oder umbenannt", "Moved or renamed"], changed: ["Inhalt geändert", "Content changed"],
+    unassigned: ["Nicht eindeutig zugeordnet", "Unassigned"],
+  };
+
+  function renderArchiveScan(state) {
+    const active = archiveScanActive.has(state.status);
+    const cancelling = state.status === "cancelling";
+    archiveScanId = state.id;
+    archiveScanButton.disabled = active;
+    archiveScanCancel.hidden = !active;
+    archiveScanCancel.disabled = !state.id || cancelling;
+    archiveScanCancel.textContent = archiveScanText("Scan abbrechen", "Cancel scan");
+    archiveScanProgress.hidden = !active;
+    if (state.percent == null) archiveScanProgress.removeAttribute("value");
+    else archiveScanProgress.value = state.percent;
+    const phases = {
+      idle: ["Bereit", "Ready"], queued: ["Scan wartet", "Scan queued"],
+      discovery: ["Archivdateien werden erfasst", "Discovering archive files"],
+      hashing: ["Dateien werden per SHA-256 geprüft", "Checking files with SHA-256"],
+      completed: ["Scan abgeschlossen", "Scan complete"],
+      failed: ["Scan fehlgeschlagen", "Scan failed"],
+      interrupted: ["Unterbrochen · wird erneut gestartet", "Interrupted · restarting"],
+      cancelling: ["Scan wird abgebrochen", "Cancelling scan"],
+      cancelled: ["Scan abgebrochen", "Scan cancelled"],
+    };
+    const status = state.status === "running" ? state.phase : state.status;
+    const counters = Number.isInteger(state.total)
+      ? " · " + state.checked + " / " + state.total + " " + archiveScanText("Dateien", "files")
+        + (state.percent == null ? "" : " · " + state.percent + " %"
+          + (state.total_bytes > 0 ? archiveScanText(" der Daten", " of data") : ""))
+      : "";
+    const eta = state.eta_seconds == null
+      ? archiveScanText("Wird berechnet", "Calculating")
+      : state.eta_seconds < 60
+        ? archiveScanText("Weniger als eine Minute", "Less than a minute")
+        : archiveScanText("Ca. ", "About ") + Math.ceil(state.eta_seconds / 60) + " min";
+    archiveScanState.textContent = archiveScanText(...phases[status]) + counters
+      + (state.status === "running" && state.phase === "hashing"
+        ? " · " + archiveScanText("Restzeit", "Time remaining") + " · " + eta : "")
+      + (state.status === "failed" && state.error ? " · " + state.error : "");
+    archiveScanLast.textContent = archiveScanText("Letzter erfolgreicher Scan", "Last successful scan") + " · "
+      + (state.last_success_at ? new Date(state.last_success_at).toLocaleString(document.documentElement.lang)
+        : archiveScanText("Noch keiner", "None yet"));
+    const findings = Object.entries(state.result || {}).filter(([, count]) => count);
+    archiveScanResult.textContent = findings.length
+      ? findings.map(([kind, count]) => archiveScanText(...archiveScanKinds[kind]) + " " + count).join(" · ")
+        + " · " + archiveScanText("Details unter Aufgaben", "See Tasks for details")
+      : state.result ? archiveScanText("Keine Abweichungen gefunden.", "No differences found.") : "";
+    if (state.technical_backups) {
+      archiveScanResult.textContent += " · " + archiveScanText("Technische Übernahmesicherungen", "Technical adoption backups")
+        + " " + state.technical_backups;
+    }
+    const pending = archiveScanDialog?.open && !archiveScanButton.closest(".bk-settings-panel").hidden;
+    if (pending && active) archiveScanTimer = setTimeout(() => refreshArchiveScan(), 2000);
+  }
+
+  async function refreshArchiveScan(method="GET", scanId=null) {
+    if (!archiveScanButton) return;
+    const request = ++archiveScanRequest;
+    clearTimeout(archiveScanTimer);
+    if (method==="POST") {
+      archiveScanButton.disabled = true;
+      archiveScanCancel.disabled = true;
+    }
+    try {
+      const path = "/api/settings/archive-inventory" + (scanId ? "/" + encodeURIComponent(scanId) + "/cancel" : "");
+      const state = await bkJson(path, {method, cache:"no-store"});
+      if (request === archiveScanRequest) {
+        renderArchiveScan(state);
+        if (state.status === "completed") window.dispatchEvent(new Event("bk-activity-refresh"));
+      }
+    } catch (error) {
+      if (request !== archiveScanRequest) return;
+      archiveScanState.textContent = error.message;
+      if (archiveScanDialog?.open && !archiveScanButton.closest(".bk-settings-panel").hidden) {
+        archiveScanTimer = setTimeout(() => refreshArchiveScan(), 3000);
+      }
+    }
+  }
+  archiveScanButton?.addEventListener("click", () => refreshArchiveScan("POST"));
+  archiveScanCancel?.addEventListener("click", () => {
+    if (archiveScanId) refreshArchiveScan("POST", archiveScanId);
+  });
+  archiveScanDialog?.addEventListener("close", () => clearTimeout(archiveScanTimer));
+  window.addEventListener("bk-language-changed", () => {
+    if (archiveScanDialog?.open && archiveScanButton && !archiveScanButton.closest(".bk-settings-panel").hidden) {
+      refreshArchiveScan();
+    }
+  });
+
   function setSettingsArea(area) {
     document.querySelectorAll("[data-bk-settings-area]").forEach(button => {
       button.classList.toggle("active", button.dataset.bkSettingsArea === area);
@@ -4679,6 +4786,8 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
     document.querySelectorAll("[data-bk-settings-panel]").forEach(panel => {
       panel.hidden = panel.dataset.bkSettingsPanel !== area;
     });
+    if (area === "general") refreshArchiveScan();
+    else clearTimeout(archiveScanTimer);
   }
   document.querySelectorAll("[data-bk-settings-area]").forEach(button => {
     button.addEventListener("click", () => setSettingsArea(button.dataset.bkSettingsArea));
@@ -4693,6 +4802,7 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
   document.querySelector("[data-bk-open-settings]")?.addEventListener("click", () => {
     openDialog("bk-settings-dialog");
     bkRefreshLibraryManagement();
+    if (archiveScanButton && !archiveScanButton.closest(".bk-settings-panel").hidden) refreshArchiveScan();
   });
   document.querySelector("[data-bk-open-library]")?.addEventListener("click", () => {
     openDialog("bk-library-dialog");
@@ -5214,6 +5324,17 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
         bkEscapeNotice(row.details.event_id) +
         '">Archiv prüfen</button>'
       ) : "";
+      const inventoryDetails = row.kind === "archive_inventory_scan" && Array.isArray(row.details?.examples)
+        ? '<details><summary>' + bk0511NoticeLanguage("Gefundene Pfade", "Paths found") + '</summary>'
+          + '<ul style="overflow-wrap:anywhere">' + row.details.examples.map(example =>
+            '<li>' + bkEscapeNotice(archiveScanText(...archiveScanKinds[example.kind])) + ' · <span data-bk-preserve-language>'
+            + bkEscapeNotice(example.path + (example.observed_path ? " → " + example.observed_path : "")) + '</span></li>'
+          ).join("") + '</ul>'
+          + (row.details.event_id
+            ? '<a href="/events?event=' + encodeURIComponent(row.details.event_id) + '">'
+              + bk0511NoticeLanguage("Ereignis öffnen", "Open event") + '</a>' : '')
+          + '</details>'
+        : "";
       const renameButtons = required && row.kind === "filename_rename"
         ? (["shared_workspace","central_stock"].includes(row.root_kind)
           ? '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:9px">' +
@@ -5240,6 +5361,7 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
           ? '<div style="margin-top:8px">' + archiveButton + '</div>'
           : '') +
         renameButtons +
+        inventoryDetails +
         '</div>'
       );
     }).join("");
@@ -5736,13 +5858,6 @@ BIBLIOTHEKAR_JS = EVENT_PREFERENCES_JS + r"""
     try { sessionStorage.removeItem("bk-tab-navigation-0451"); } catch (_) {}
   });
 
-  fetch("/api/health", {cache: "no-store"}).then(r => r.ok ? r.json() : null).then(data => {
-    if (!data) return;
-    document.querySelectorAll("[data-bk-version]").forEach(node => {
-      const deployment = data.deployment_version || data.version || "";
-      node.textContent = deployment;
-    });
-  }).catch(() => {});
 })();
 """
 
@@ -5981,6 +6096,19 @@ def _shell_markup(active_area: str, subarea: str | None) -> str:
         <div class="bk-language-note">Die Sprache betrifft die Oberfläche. Vorhandene Ordnernamen, Benutzereingaben und Dateipfade bleiben unverändert.</div>
       </section>
       <section class="bk-settings-group">
+        <strong>Archivbestand</strong>
+        <div class="bk-library-actions" style="margin-top:12px">
+          <button id="bk-archive-scan-start" type="button">Archiv neu scannen</button>
+        </div>
+        <p id="bk-archive-scan-last" class="bk-language-note" data-bk-preserve-language></p>
+        <p id="bk-archive-scan-state" class="bk-language-note" role="status" data-bk-preserve-language></p>
+        <div class="bk-library-actions">
+          <progress id="bk-archive-scan-progress" max="100" aria-label="Fortschritt des Archivscans" hidden></progress>
+          <button id="bk-archive-scan-cancel" type="button" data-bk-preserve-language hidden>Scan abbrechen</button>
+        </div>
+        <p id="bk-archive-scan-result" class="bk-language-note" data-bk-preserve-language></p>
+      </section>
+      <section class="bk-settings-group">
         <strong>Sitzung</strong>
         <div class="bk-library-actions" style="margin-top:12px">
           <button id="bk-sign-out" type="button">Abmelden</button>
@@ -6057,7 +6185,7 @@ def _shell_markup(active_area: str, subarea: str | None) -> str:
       <button class="bk-dialog-close" type="button" data-bk-dialog-close aria-label="Schließen">×</button>
     </div>
     <p style="line-height:1.55">Bibliothekar organisiert Kameraimporte sicher vom ersten Einlesen bis in die dauerhafte Kamerabibliothek.</p>
-    <p style="color:var(--bk-muted)">Version <span data-bk-version>1.1.2</span></p>
+    <p style="color:var(--bk-muted)">Version <span data-bk-version>{escape(__version__)}</span></p>
   </div>
 </dialog>
 
