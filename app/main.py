@@ -13959,6 +13959,7 @@ def index() -> str:
       if (sdRecheckTasks.get(device) === taskId) return;
       sdRecheckTasks.set(device, taskId);
       let progressMessage;
+      let observedActive = false;
       const poll = async () => {
         try {
           const response = await fetch("/api/sd-rechecks/" + encodeURIComponent(taskId));
@@ -13974,6 +13975,7 @@ def index() -> str:
           const pendingMessage = sourceHelperEnabled ? "SD-Sicherung wird geprüft." : "Quellprüfung läuft.";
           const message = importUiText(task.error_message || task.progress_message || pendingMessage);
           if (active) {
+            observedActive = true;
             noticeElement.classList.remove("error-text");
             progressMessage = message + " · " + percent + "%";
             noticeElement.textContent = progressMessage;
@@ -13985,7 +13987,9 @@ def index() -> str:
             noticeElement.textContent = message;
           } else {
             if (noticeElement.textContent === progressMessage) noticeElement.textContent = "";
-            if (initiatedHere) showImportActionNotice(message);
+            if (initiatedHere || (observedActive && task.result?.status === "already_backed_up")) {
+              showImportActionNotice(message);
+            }
           }
           sdRecheckTasks.delete(device);
           if (localStorage.getItem(sdRecheckKey(device)) === taskId) localStorage.removeItem(sdRecheckKey(device));

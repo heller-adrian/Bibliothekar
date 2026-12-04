@@ -208,16 +208,22 @@ def test_ui_persists_request_before_post_and_resumes_polling(tmp_path):
     from tests.backend.test_rc3_mobile import node
     html=main.index()
     start=html.index('    const sdRecheckTasks =');end=html.index('    refreshButton.addEventListener',start)
+    notice_start=html.index('    function showImportActionNotice')
+    notice_end=html.index('    async function requestForcedImportCancel',notice_start)
     script=r'''
 const sourceHelperEnabled=true;
 const store={},timers=[],posts=[];let task={state:'verifying',progress_current:250,progress_total:1000,progress_message:'Checking'};
 const localStorage={getItem:k=>store[k]||null,setItem:(k,v)=>store[k]=v,removeItem:k=>delete store[k]};
 const noticeElement={textContent:'',classList:{toggle(){},add(){},remove(){}}};
+const actionNotice={textContent:'',hidden:true};
+const document={getElementById:id=>{if(id!=='import-action-notice')throw Error(id);return actionNotice;}};
+let pendingImportCancellation=null,importActionNoticeTimer;
 const folderImportButton={},sdImportButton={},deviceImportButton={},driveFolderImportButton={};
 const window={dispatchEvent(){}},crypto={getRandomValues:bytes=>{bytes.fill(0);bytes[15]=1;return bytes}};
 const bk0511ImportLabel=(de,en)=>en,importUiText=v=>v;
 const loadJobs=async()=>{},loadSourceDevices=async()=>{},updateDriveControls=()=>{},currentFolderPath='CARD';
-const setTimeout=f=>timers.push(f);
+const setTimeout=f=>{timers.push(f);return f;};
+const clearTimeout=f=>{const index=timers.indexOf(f);if(index>=0)timers.splice(index,1);};
 let drop=true;
 const fetch=async(url,options)=>{
  if(options){const payload=JSON.parse(options.body);posts.push(payload);
@@ -227,7 +233,7 @@ const fetch=async(url,options)=>{
  }
  return {ok:true,status:200,json:async()=>task};
 };
-''' + html[start:end] + r'''
+''' + html[notice_start:notice_end] + html[start:end] + r'''
 (async()=>{
  await startFolderImportSelection('removable','CARD','SD Card','sd_card',true);
  await startFolderImportSelection('removable','CARD','SD Card','sd_card',true);
@@ -240,13 +246,20 @@ const fetch=async(url,options)=>{
  // Enumerating real Storage exposes keys; use the saved record directly here.
  await followSdRecheck(saved,'CARD');
  if(sdRecheckTasks.size!==1||timers.length!==1)throw Error('resume missing');
- task={state:'completed',progress_current:1000,progress_total:1000,progress_message:'All recordings are already backed up.'};
+ task={state:'completed',progress_current:1000,progress_total:1000,result:{status:'already_backed_up'},progress_message:'All recordings are already backed up.'};
  await timers.shift()();
- if(sdRecheckTasks.size||store['bk-sd-recheck:CARD']||!noticeElement.textContent.includes('already backed up'))throw Error('completion missing');
+ if(sdRecheckTasks.size||store['bk-sd-recheck:CARD']||!actionNotice.textContent.includes('already backed up'))throw Error('completion missing');
+ await timers.shift()();
+ if(!actionNotice.hidden)throw Error('completion did not expire');
  // A failed task remains visible, and a deliberate next attempt gets a fresh identity.
  localStorage.setItem('bk-sd-recheck:CARD',saved);task={state:'failed',progress_current:12,progress_total:1000,error_message:'Copy damaged'};
  await followSdRecheck(saved,'CARD');if(noticeElement.textContent!=='Copy damaged')throw Error('failure hidden');
  if(store['bk-sd-recheck:CARD'])throw Error('retry blocked');
+ task={state:'verifying',progress_current:250,progress_total:1000,progress_message:'Checking'};
+ await followSdRecheck(saved,'CARD');
+ task={state:'completed',result:{status:'import_queued'},progress_message:'Folder import accepted'};
+ await timers.shift()();
+ if(!actionNotice.hidden)throw Error('acceptance replayed after reload');
 })().catch(e=>{console.error(e);process.exitCode=1});
 '''
     node(tmp_path,script)
