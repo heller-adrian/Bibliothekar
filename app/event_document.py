@@ -127,6 +127,8 @@ def build_event_document_from_db(
         if event is None or str(event["event_level"]) != "parent":
             return None
 
+        event = dict(event)
+        project_anchor_date = event.get("project_anchor_date")
         status = str(event["status"])
         if status == "archived":
             if not include_archived:
@@ -269,7 +271,7 @@ def build_event_document_from_db(
             "id": str(event["id"]),
             "name": str(event["name"]),
             "event_kind": str(event["event_kind"] or "event"),
-            **({"project_anchor_date": event["project_anchor_date"]} if event["project_anchor_date"] else {}),
+            **({"project_anchor_date": project_anchor_date} if project_anchor_date else {}),
             "start_date": _iso_date(event["start_datetime"]),
             "end_date": _iso_date(event["end_datetime"]),
             "start_datetime": str(event['start_datetime']),
