@@ -569,26 +569,32 @@ def _snapshot_from_inventory(
     event: dict[str, Any],
     layout_state: dict[str, Any],
     root_kind: str,
+    *,
+    inventory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     event_id = str(event["id"])
     leaves = _leaf_prefixes(connection, event)
     leaf_defs = leaf_descriptors(connection, event, leaves)
     stored_leaves = effective_leaf_layouts(connection, event_id)
-    dir_rows = connection.execute(
-        """SELECT event_relative_path FROM event_inventory_directories
-           WHERE event_id=? AND root_kind=? ORDER BY event_relative_path""",
-        (event_id, root_kind),
-    ).fetchall()
-    observed_dirs = [_safe_rel(row["event_relative_path"]) for row in dir_rows]
+    if inventory is not None:
+        observed_dirs = [_safe_rel(path) for path in inventory["directories"]]
+        known_rows = inventory["files"]
+    else:
+        dir_rows = connection.execute(
+            """SELECT event_relative_path FROM event_inventory_directories
+               WHERE event_id=? AND root_kind=? ORDER BY event_relative_path""",
+            (event_id, root_kind),
+        ).fetchall()
+        observed_dirs = [_safe_rel(row["event_relative_path"]) for row in dir_rows]
 
-    known_rows = connection.execute(
-        """SELECT known_file_id,family_id,relative_path,event_relative_path,filename,
-                  size_bytes,sha256,asset_kind,selected_capture_time
-           FROM event_inventory_files
-           WHERE event_id=? AND root_kind=?
-           ORDER BY event_relative_path""",
-        (event_id, root_kind),
-    ).fetchall()
+        known_rows = connection.execute(
+            """SELECT known_file_id,family_id,relative_path,event_relative_path,filename,
+                      size_bytes,sha256,asset_kind,selected_capture_time
+               FROM event_inventory_files
+               WHERE event_id=? AND root_kind=?
+               ORDER BY event_relative_path""",
+            (event_id, root_kind),
+        ).fetchall()
     known_counts: dict[int, int] = {}
     observed_known: dict[int, dict[str, Any]] = {}
     assets: list[dict[str, Any]] = []

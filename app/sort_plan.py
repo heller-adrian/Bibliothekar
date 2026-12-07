@@ -528,9 +528,8 @@ def _reapply_physical_event_prefix(
                     or old_event.get("parent_event_id")
                 ):
                     continue
-                start = str(old_event.get("start_datetime") or "")
                 folder = str(old_event.get("folder_name") or "").strip()
-                year = start[:4]
+                year = event_folder_year(old_event)
                 if len(year) == 4 and year.isdigit() and folder:
                     return _safe_relative_path(
                         PurePosixPath(year, folder).as_posix(),

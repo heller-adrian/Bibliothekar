@@ -8156,7 +8156,11 @@ def api_event_structure(job_id: str, event_id: str):
         assignment_days = assigned_day_keys_by_event(c, event_id)
         saved_leaf_layouts = list(stored_leaf_layouts(c, event_id).values())
         root_kind = "camera_archive" if str(event.get("status") or "") == "archived" else "shared_workspace"
-        scan_errors = [item for item in (live_refresh or {}).get("errors", []) if str(item.get("event_id")) == str(event_id)]
+        live = live_refresh or {}
+        scan_errors = [item for item in live.get("errors", []) if str(item.get("event_id")) == str(event_id)]
+        snapshot = live.get("snapshot")
+        if snapshot and (snapshot["event"]["id"] != event_id or snapshot["root_kind"] != root_kind):
+            snapshot = None
         if str(event.get("status") or "") not in {"applied", "archived"}:
             physical_state = {
                 "available": False,
@@ -8164,16 +8168,22 @@ def api_event_structure(job_id: str, event_id: str):
             }
         elif scan_errors:
             physical_state = {"available": False, "reason": str(scan_errors[0].get("message") or "Inventory unavailable")}
+        elif "snapshot" in live and snapshot is None:
+            physical_state = {"available": False, "reason": "Der Ereignisordner ist am erwarteten Speicherort nicht verfügbar."}
         else:
             event_row = c.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
             try:
-                measured = _snapshot_from_inventory(c, dict(event_row), get_event_layout(c, event_id), root_kind)
-                # Real directory inventory, not the saved tree and not a projection of event.json.
-                observed = list(measured.get("observed_directories") or [])
-                observed_files = [str(row["event_relative_path"]) for row in c.execute(
-                    "SELECT event_relative_path FROM event_inventory_files WHERE event_id=? AND root_kind=?",
-                    (event_id, root_kind),
-                ).fetchall()]
+                measured = _snapshot_from_inventory(
+                    c, dict(event_row), get_event_layout(c, event_id), root_kind, inventory=snapshot,
+                )
+                observed = measured.get("observed_directories") or []
+                if snapshot is not None:
+                    observed_files = [str(row["event_relative_path"]) for row in snapshot["files"]]
+                else:
+                    observed_files = [str(row["event_relative_path"]) for row in c.execute(
+                        "SELECT event_relative_path FROM event_inventory_files WHERE event_id=? AND root_kind=?",
+                        (event_id, root_kind),
+                    )]
                 actual_dirs = set(observed)
                 for rel in observed_files:
                     parts = rel.split("/")
@@ -8181,7 +8191,7 @@ def api_event_structure(job_id: str, event_id: str):
                         actual_dirs.add("/".join(parts[:depth]))
                 physical_state = {
                     "available": True,
-                    "event_prefix": str((measured.get("root_rename") or {}).get("new_path") or event_folder_year(event_row) + "/" + str(event_row["folder_name"])),
+                    "event_prefix": str((snapshot or {}).get("event_prefix") or (measured.get("root_rename") or {}).get("new_path") or event_folder_year(event_row) + "/" + str(event_row["folder_name"])),
                     "directories": sorted(actual_dirs),
                     "directory_added": measured.get("directory_added") or [],
                     "directory_removed": measured.get("directory_removed") or [],

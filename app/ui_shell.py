@@ -1802,6 +1802,22 @@ EVENT_PREFERENCES_CSS = r"""
   white-space:nowrap;
   font-size:.92rem;
 }
+#bk-project-settings > summary { display:grid; grid-template-columns:minmax(0, 1fr) auto minmax(0, 1fr); }
+#bk-project-settings > summary::before { justify-self:start; }
+#bk-project-settings > summary > span:last-child { color:var(--bk-muted); font-weight:600; }
+.bk-project-settings-fields {
+  display:grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items:center;
+  gap:6px 12px;
+}
+.bk-project-settings-fields .bk-project-enabled { justify-self:end; }
+.bk-project-settings-fields input[type="text"] { grid-column:1 / -1; }
+.bk-project-options { display:flex; flex-wrap:wrap; gap:9px 16px; margin-top:12px; }
+@media (max-width:480px) {
+  .bk-project-settings-fields { grid-template-columns:minmax(0, 1fr); }
+  .bk-project-settings-fields .bk-project-enabled { grid-row:1; justify-self:start; margin-bottom:4px; }
+}
 #bk-event-naming-settings input[type="checkbox"],
 .bk-compact-toggle input[type="checkbox"] {
   width:18px !important;
@@ -4131,7 +4147,7 @@ function bkEventPreferences(bkJson, bkEscape) {
     namingStatus.textContent="Wird gespeichert …";
     try {
       await saveAndVerify();
-      namingStatus.textContent="Gespeichert. Die Einstellung gilt nur für neue Ereignisse, Unterereignisse und Sammelordner.";
+      namingStatus.textContent="Gespeichert. Die Einstellung gilt nur für neue Ereignisse, Unterereignisse, Sammelordner und Projektordner.";
     } catch(error) {
       namingStatus.textContent=error.message;
     }
@@ -4197,15 +4213,20 @@ EVENT_PREFERENCES_MARKUP = r"""
           </div>
         </details>
 
-        <details class="bk-settings-card">
-          <summary><span>Projektordner</span></summary>
+        <details class="bk-settings-card" id="bk-project-settings">
+          <summary><span>Projektordner</span><span>Standard „Project“</span></summary>
           <div class="bk-settings-card-body">
-            <label class="bk-compact-toggle"><input id="bk-project-enabled" type="checkbox"> <span>Projektordner verwenden</span></label>
-            <label style="display:grid;gap:6px"><span>Projektzusatz</span><input id="bk-project-label" value="Project"></label>
-            <label class="bk-compact-toggle"><input id="bk-project-include-label" type="checkbox" checked> <span>Projektzusatz verwenden</span></label>
-            <label class="bk-compact-toggle"><input id="bk-project-include-year" type="checkbox"> <span>Jahr einbeziehen</span></label>
-            <label class="bk-compact-toggle"><input id="bk-project-include-month" type="checkbox"> <span>Monat einbeziehen</span></label>
-            <label class="bk-compact-toggle"><input id="bk-project-include-day" type="checkbox"> <span>Tag einbeziehen</span></label>
+            <div class="bk-project-settings-fields">
+              <label for="bk-project-label">Projektzusatz</label>
+              <label class="bk-compact-toggle bk-project-enabled"><input id="bk-project-enabled" type="checkbox"> <span>Projektordner verwenden</span></label>
+              <input id="bk-project-label" type="text" value="Project">
+            </div>
+            <div class="bk-project-options">
+              <label class="bk-compact-toggle"><input id="bk-project-include-label" type="checkbox" checked> <span>Projektzusatz verwenden</span></label>
+              <label class="bk-compact-toggle"><input id="bk-project-include-year" type="checkbox"> <span>Jahr einbeziehen</span></label>
+              <label class="bk-compact-toggle"><input id="bk-project-include-month" type="checkbox"> <span>Monat einbeziehen</span></label>
+              <label class="bk-compact-toggle"><input id="bk-project-include-day" type="checkbox"> <span>Tag einbeziehen</span></label>
+            </div>
             <div class="bk-language-note">Der erste Aufnahmetag bei der Anlage bestimmt das Datum im Ordnernamen.</div>
           </div>
         </details>

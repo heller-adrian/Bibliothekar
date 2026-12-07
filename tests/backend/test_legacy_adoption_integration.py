@@ -2610,6 +2610,15 @@ def test_repeated_camera_names_survive_cross_year_adoption_and_archive_lifecycle
         "folder_layout": event["folder_layout"],
     })["parent_event"]
     new_event, new_job = refiling["id"], refiling["job_id"]
+    def current_event_tasks():
+        return [task for task in _json(client, "GET", "/api/tasks")["tasks"]
+                if task.get("event_id") == new_event]
+
+    if project:
+        [task] = current_event_tasks()
+        assert (task["kind"], task["title"], task["href"]) == (
+            "planned_apply", "Projekt anwenden", f"/workspace?job={new_job}&task=planned:{new_event}",
+        )
     summary = _json(client, "GET", "/api/workspace/summary?jobs=&physical_refresh=false")
     assert [group["event_id"] for group in summary["planning_overview"]["event_groups"]] == [new_event]
     library = resolve_library_context(registry, "main")
@@ -2621,12 +2630,38 @@ def test_repeated_camera_names_survive_cross_year_adoption_and_archive_lifecycle
     execute_sort_run(database, run["id"], compat)
     relative = event_root_relative(refiling)
     staged = shared_work_root(compat) / relative
+    if project:
+        [task] = current_event_tasks()
+        assert (task["kind"], task["title"], task["href"]) == (
+            "archive_pending", "Projekt archivieren", f"/transfer?event={new_event}",
+        )
+        # Changes after sort apply are visible in the GET even though it cannot
+        # refresh the persisted inventory. Restore the layout before archiving.
+        original_directories = {p.relative_to(staged).as_posix() for p in staged.rglob("*") if p.is_dir()}
+        assert {"All", "All/JPG", "Export"} <= original_directories
+        additional = staged / "Additional preview folder"
+        additional.mkdir()
+        structure_url = f"/api/jobs/{new_job}/events/{new_event}/structure"
+        physical = _json(client, "GET", structure_url)["physical_state"]
+        assert physical["available"] is True
+        assert physical["event_prefix"] == relative.as_posix()
+        assert original_directories | {additional.name} <= set(physical["directories"])
+        assert additional.name in physical["directory_added"]
+        assert not physical["directory_removed"]
+        with database_connection(database) as connection:
+            assert connection.execute(
+                "SELECT 1 FROM event_inventory_directories WHERE event_id=? AND event_relative_path=?",
+                (new_event, additional.name),
+            ).fetchone() is None
+        additional.rmdir()
     shutil.copytree(staged, archive / relative)
     shutil.rmtree(staged)
     proof = verify_event_archive(database, archive, new_job, new_event, workspace_path=compat)
     assert proof["verified"], proof
     finalized = finalize_manually_moved_event_if_verified(database, compat, archive, new_job, new_event, proof)
     assert finalized["manual_archive_finalized"]
+    if project:
+        assert current_event_tasks() == []
     with database_connection(database) as connection:
         refiled = event_file_rows(connection, new_event)
     def links(rows):

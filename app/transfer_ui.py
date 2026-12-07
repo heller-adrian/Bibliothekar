@@ -413,6 +413,7 @@ TRANSFER_HTML = r'''<!doctype html>
     if(!open.length) archiveList.innerHTML='<div class="empty">Keine offenen Ereignisse zur Archivprüfung.</div>';
     for(const item of open){
       const card=document.createElement('article');card.className='card archive-check-card';
+      card.dataset.eventId=item.event_id;
       const verification=item.released
         ?'Arbeitsbereich freigegeben'
         :(item.verified
@@ -532,7 +533,18 @@ TRANSFER_HTML = r'''<!doctype html>
 
   refreshArchiveBatch();
   load()
-    .then(autoVerifyFromLocation)
+    .then(()=>{
+      const eventId=new URLSearchParams(location.search).get('event');
+      if(eventId){
+        const card=Array.from(archiveList.children).find(item=>item.dataset.eventId===eventId);
+        if(card){
+          card.tabIndex=-1;
+          card.focus({preventScroll:true});
+          card.scrollIntoView({block:'center'});
+        }
+      }
+      return autoVerifyFromLocation();
+    })
     .catch(error=>{archiveList.innerHTML=`<div class="notice">${escapeHtml(error.message)}</div>`;historyList.innerHTML='';});
 </script>
 </body>

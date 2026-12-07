@@ -4959,14 +4959,16 @@ def list_global_tasks(database_path: Path, *, eligible_family_ids: set[int] | No
         # Veraltete Neu-Zuordnungen sind keine Aufgaben. Sie entstehen z. B.,
         # wenn eine Familie spaeter wieder direkt einem gueltigen Ereignis
         # zugeordnet wurde.
-        from app.event_reassignment import (
-            reconcile_stale_event_reassignments,
-            reconcile_released_free_markers,
-        )
-        cleaned = reconcile_stale_event_reassignments(connection)
-        cleaned += reconcile_released_free_markers(connection)
-        if cleaned:
-            connection.commit()
+        from app.operation_health import read_only
+        if not read_only():
+            from app.event_reassignment import (
+                reconcile_stale_event_reassignments,
+                reconcile_released_free_markers,
+            )
+            cleaned = reconcile_stale_event_reassignments(connection)
+            cleaned += reconcile_released_free_markers(connection)
+            if cleaned:
+                connection.commit()
         # A failed durable event.json write must remain visible in the
         # global task list until a later startup/retry repairs it.
         for document_task in connection.execute(
@@ -5004,6 +5006,12 @@ def list_global_tasks(database_path: Path, *, eligible_family_ids: set[int] | No
                JOIN events e ON e.id=r.event_id
                WHERE r.target_event_id IS NULL
                  AND COALESCE(r.target_kind,'') <> 'released_free'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM event_assignments ea
+                   JOIN events assigned ON assigned.id=ea.event_id
+                   WHERE ea.family_id=r.family_id
+                     AND assigned.status IN ('draft','planned','applied','archived')
+                 )
                  AND NOT EXISTS (
                    SELECT 1 FROM event_mutations m
                    WHERE m.anchor_event_id=r.event_id
@@ -5125,7 +5133,7 @@ def list_global_tasks(database_path: Path, *, eligible_family_ids: set[int] | No
         # sie müssen noch angewendet werden. Erweiterungs-/Nachtragszeilen werden
         # dabei genauso behandelt, weil auch sie einen offenen Sortierlauf darstellen.
         for row in connection.execute(
-            """SELECT e.id,e.job_id,e.name,e.folder_name FROM events e
+            """SELECT e.id,e.job_id,e.name,e.project_anchor_date FROM events e
                WHERE e.parent_event_id IS NULL AND e.status='planned'
                  AND COALESCE(TRIM(e.linkage_kind),'')=''
                  AND NOT EXISTS (
@@ -5136,14 +5144,15 @@ def list_global_tasks(database_path: Path, *, eligible_family_ids: set[int] | No
         ).fetchall():
             tasks.append({
                 'kind': 'planned_apply', 'job_id': row['job_id'], 'event_id': row['id'],
-                'title': 'Geplantes Ereignis anwenden', 'detail': str(row['name']), 'count': 1,
+                'title': 'Projekt anwenden' if row['project_anchor_date'] else 'Geplantes Ereignis anwenden',
+                'detail': str(row['name']), 'count': 1,
                 'href': f"/workspace?job={row['job_id']}&task=planned:{row['id']}",
             })
 
         # Applied events are not finished until their camera archive verification
         # has completed. Keep one actionable task per active root event.
         for row in connection.execute(
-            """SELECT e.id,e.job_id,e.name FROM events e
+            """SELECT e.id,e.job_id,e.name,e.project_anchor_date FROM events e
                WHERE e.parent_event_id IS NULL AND e.status='applied'
                  AND COALESCE(TRIM(e.linkage_kind),'')=''
                  AND NOT EXISTS (
@@ -5155,9 +5164,11 @@ def list_global_tasks(database_path: Path, *, eligible_family_ids: set[int] | No
         ).fetchall():
             tasks.append({
                 'kind':'archive_pending','job_id':row['job_id'],
-                'event_id':row['id'],'title':'Ereignis archivieren',
-                'detail':str(row['name']),'count':1,
-                'href':f"/events?job={row['job_id']}",
+                'event_id': row['id'],
+                'title': 'Projekt archivieren' if row['project_anchor_date'] else 'Ereignis archivieren',
+                'detail': str(row['name']), 'count': 1,
+                'href': (f"/transfer?event={row['id']}" if row['project_anchor_date']
+                         else f"/events?job={row['job_id']}"),
             })
 
         # Nach einer abgeschlossenen Archivänderung liegen herausgefallene

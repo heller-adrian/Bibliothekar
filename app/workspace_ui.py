@@ -180,6 +180,10 @@ WORKSPACE_HTML = r"""<!doctype html>
       border-color: var(--warning);
     }
 
+    #project-button {
+      border-color: var(--success) !important;
+    }
+
     .toolbar {
       display: grid;
       grid-template-columns:
@@ -2816,10 +2820,12 @@ WORKSPACE_HTML = r"""<!doctype html>
         return;
       }
 
-      postSaveTitle.textContent = planned.length === 1 ? "1 geplantes Ereignis" : `${planned.length} geplante Ereignisse`;
-      postSaveDetail.textContent = `${families} Familien · ${files} Dateien. Standardmäßig werden alle unabhängigen geplanten Ereignisse angewendet.`
+      const singleProject = planned.length === 1 && planned[0].project_anchor_date;
+      postSaveTitle.textContent = singleProject ? "1 geplantes Projekt" : planned.length === 1 ? "1 geplantes Ereignis" : `${planned.length} geplante Ereignisse`;
+      postSaveDetail.textContent = `${families} Familien · ${files} Dateien.`
+        + (planned.length > 1 ? " Standardmäßig werden alle unabhängigen geplanten Ereignisse angewendet." : "")
         + (reconcileTargets.length ? ` ${reconcileTargets.length} Ziel(e) einer offenen Nachsortierung sind davon ausgenommen und werden gemeinsam reconciled.` : "");
-      applySavedEventButton.textContent = planned.length === 1 ? "Ereignis anwenden" : "Alle geplanten Ereignisse anwenden";
+      applySavedEventButton.textContent = singleProject ? "Projekt anwenden" : planned.length === 1 ? "Ereignis anwenden" : "Alle geplanten Ereignisse anwenden";
       applySavedEventButton.disabled = planned.length === 0;
     }
 
@@ -2965,9 +2971,11 @@ WORKSPACE_HTML = r"""<!doctype html>
       const start = String(event.start_datetime || "");
       const end = String(event.end_datetime || "");
       const status = workspaceStatusLabel(event.status || "");
-      const kind = event.event_kind === "no_event"
-        ? bk0511PreviewLabel("Ohne Ereignis", "Unassigned")
-        : bk0511PreviewLabel("Ereignis", "Event");
+      const kind = event.project_anchor_date
+        ? bk0511PreviewLabel("Projekt", "Project")
+        : event.event_kind === "no_event"
+          ? bk0511PreviewLabel("Ohne Ereignis", "Unassigned")
+          : bk0511PreviewLabel("Ereignis", "Event");
       const subfolders = event.folder_layout?.structure_enabled === false
         ? bk0511PreviewLabel("Direkt im Ereignis", "Directly in event")
         : bk0511PreviewLabel("Unterordnerstruktur aktiv", "Subfolder structure enabled");
@@ -5107,10 +5115,12 @@ WORKSPACE_HTML = r"""<!doctype html>
         });
         if (matched) {
           postSaveAction.hidden = false;
-          postSaveTitle.textContent = "Dieses geplante Ereignis anwenden";
-          postSaveDetail.textContent = "Die Aufgabe hat genau dieses Ereignis vorausgewählt; andere geplante Ereignisse bleiben unangetastet.";
-          applySavedEventButton.textContent = "Dieses Ereignis anwenden";
-          applySavedEventStatus.textContent = "Offene Aufgabe: Dieses geplante Ereignis muss noch angewendet werden.";
+          const event = (workspace?.events || []).find(item=>String(item.id)===wanted);
+          const isProject = Boolean(event?.project_anchor_date);
+          postSaveTitle.textContent = isProject ? "Dieses geplante Projekt anwenden" : "Dieses geplante Ereignis anwenden";
+          postSaveDetail.textContent = isProject ? "Die Aufgabe hat dieses Projekt vorausgewählt." : "Die Aufgabe hat genau dieses Ereignis vorausgewählt; andere geplante Ereignisse bleiben unangetastet.";
+          applySavedEventButton.textContent = isProject ? "Dieses Projekt anwenden" : "Dieses Ereignis anwenden";
+          applySavedEventStatus.textContent = isProject ? "Offene Aufgabe: Dieses geplante Projekt muss noch angewendet werden." : "Offene Aufgabe: Dieses geplante Ereignis muss noch angewendet werden.";
         } else {
           applySavedEventStatus.textContent = "Das geplante Ereignis ist nicht mehr offen.";
         }
