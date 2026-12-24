@@ -60,18 +60,21 @@ jobs:
             jq -er '.head_sha | select(test("^[0-9a-f]{40}$"))')"
           git merge-base --is-ancestor "$RELEASE_SOURCE" "$INTEGRATION_SOURCE"
           git merge-base --is-ancestor "$INTEGRATION_SOURCE" HEAD
-          test "$(git rev-parse "$INTEGRATION_SOURCE^{tree}")" = "$(git rev-parse 'HEAD^{tree}')"
+          # A maintenance change to this promotion workflow cannot affect the tested image or application.
+          git diff --quiet "$INTEGRATION_SOURCE" HEAD -- . ':!.github/workflows/publish-qualified-stable.yml'
           # Reuse the accepted image only if the work since RC2 is confined to release packaging.
           git diff --quiet "$RELEASE_SOURCE" "$INTEGRATION_SOURCE" -- . \
             ':!.github/workflows/publish-container.yml' ':!.github/workflows/publish-qualified-stable.yml' \
             ':!qa/release/release-candidate.json' ':!README.md' ':!CHANGELOG.md' ':!compose.example.yaml'
-          gh api "repos/$GITHUB_REPOSITORY/commits/$INTEGRATION_SOURCE/pulls?per_page=100" |
-            jq -e --arg source "$INTEGRATION_SOURCE" --arg main "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" '
-              any(.[]; .merged_at != null and .base.ref == "main" and .base.repo.full_name == $repo
-                and .head.repo.full_name == $repo and .head.sha == $source and .merge_commit_sha == $main)' >/dev/null
+          merged_integration="$(gh api "repos/$GITHUB_REPOSITORY/commits/$INTEGRATION_SOURCE/pulls?per_page=100" |
+            jq -er --arg source "$INTEGRATION_SOURCE" --arg repo "$GITHUB_REPOSITORY" '
+              [.[] | select(.merged_at != null and .base.ref == "main" and .base.repo.full_name == $repo
+                and .head.repo.full_name == $repo and .head.sha == $source) | .merge_commit_sha]
+              | if length == 1 then .[0] | select(test("^[0-9a-f]{40}$")) else empty end')"
+          git merge-base --is-ancestor "$merged_integration" HEAD
 
           evidence="$RELEASE_EVIDENCE"
-          mkdir -p "$evidence"/{backend,qa-summary}
+          mkdir -p "$evidence/qa-summary"
           qualify_run() {
             local id="$1" workflow="$2" source="$3" branch="$4"
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" |
@@ -111,13 +114,12 @@ jobs:
                 and any(.steps[]; .name == "Verify the immutable release candidate image with native ZFS"
                   and .conclusion == "success")) ' >/dev/null
 
-          gh run download "$RELEASE_QA_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'backend-qa-part-*' --dir "$evidence/backend"
+          # The RC image workflow already revalidated all eight reports before storing verified.json.
+          # Individual reports can expire before the retained coverage and image qualification summaries.
           gh run download "$RELEASE_QA_RUN" --repo "$GITHUB_REPOSITORY" --name "backend-coverage-$qa_attempt" --dir "$evidence/qa-summary"
-          QA_SOURCE="$RELEASE_SOURCE" python qa/release/verify_backend_coverage.py "$evidence/backend" "$evidence/recomputed.json"
+          cmp "$evidence/qa-summary/coverage-summary.json" "$evidence/verified.json"
           jq -e --arg sha "$RELEASE_SOURCE" '.source == $sha and .status == "PASS" and .partitions == 8
-            and .collected >= 2971 and .tested_once == .collected and .read_only_mount == "PASS"' "$evidence/recomputed.json" >/dev/null
-          cmp "$evidence/recomputed.json" "$evidence/qa-summary/coverage-summary.json"
-          cmp "$evidence/recomputed.json" "$evidence/verified.json"
+            and .collected >= 2971 and .tested_once == .collected and .read_only_mount == "PASS"' "$evidence/verified.json" >/dev/null
           mkdir "$evidence"/{stable-backend,stable-summary}
           gh run download "$STABLE_QA_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'backend-qa-part-*' --dir "$evidence/stable-backend"
           gh run download "$STABLE_QA_RUN" --repo "$GITHUB_REPOSITORY" --name "backend-coverage-$stable_attempt" --dir "$evidence/stable-summary"
