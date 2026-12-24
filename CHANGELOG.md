@@ -1,3 +1,9 @@
+## 1.1.4 – Projektordner und Arbeitsbereich
+
+- Projektordner verbinden getrennte Aufnahmetage auch über mehrere Jahre. Namenszusatz, Datumsteile und Unterordner lassen sich pro Bibliothek einstellen.
+- Für geplante und angewendete Projekte erscheinen Aufgaben zum Anwenden und Archivieren. Die Vorschau zeigt die tatsächlichen Unterordner an.
+- Ereignisse aus freigegebenen Archivaufnahmen sind schon bei der Planung in der Medienansicht sichtbar.
+
 ## 1.1.0 – Bestandsübernahme und Archivverwaltung
 
 - Bestehende Fotosammlungen sicher innerhalb eines gemeinsamen ZFS-Datasets übernehmen. Beide Ausführungswege behalten SHA-256-Prüfung, Wiederanlauf und kontrollierte Rücknahme bei.

@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       qualified_image_run:
-        description: Successful image qualification run for the source merged into main
+        description: Successful image qualification run for the accepted release candidate
+        type: string
+        default: ''
+      stable_qa_run:
+        description: Successful full Backend QA for the stable integration commit
         type: string
         default: ''
       verify_existing_adoption_image:
@@ -39,6 +43,7 @@ jobs:
     uses: ./.github/workflows/publish-qualified-stable.yml
     with:
       qualified_image_run: ${{ inputs.qualified_image_run }}
+      stable_qa_run: ${{ inputs.stable_qa_run }}
 
   verify-existing-adoption-image:
     if: github.event_name == 'workflow_dispatch' && inputs.verify_existing_adoption_image
