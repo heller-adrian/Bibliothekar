@@ -22,7 +22,8 @@ def refresh_live_event_inventories(
 ) -> dict[str, Any]:
     """Refresh observational IST snapshots for applied/archived parent events."""
     from app.operation_health import read_only
-    reconcile_trash_inventory(database_path, workspace_path)
+    if not read_only():
+        reconcile_trash_inventory(database_path, workspace_path)
     where = [
         "parent_event_id IS NULL",
         "status='applied'" if workspace_only else "status IN ('applied','archived')",
@@ -46,6 +47,7 @@ def refresh_live_event_inventories(
 
     refreshed: dict[str, dict[str, Any]] = {}
     errors: list[dict[str, str]] = []
+    snapshot = None
     for row in rows:
         current_event_id = str(row["id"])
         current_job_id = str(row["job_id"])
@@ -73,6 +75,8 @@ def refresh_live_event_inventories(
                 fast_refresh=not workspace_only,
             )
             refreshed[current_event_id] = dict(inventory.get("summary") or {})
+            if event_id is not None:
+                snapshot = inventory
         except (EventInventoryError, WorkspaceLayoutError, OSError) as error:
             if isinstance(error.__cause__, RootOperationBusy):
                 raise error.__cause__ from None
@@ -155,6 +159,8 @@ def refresh_live_event_inventories(
                         allow_missing_root=True,
                     )
                     if missing_inventory.get("event_root_missing"):
+                        if event_id is not None:
+                            snapshot = missing_inventory
                         refreshed[current_event_id] = {
                             **dict(missing_inventory.get("summary") or {}),
                             "event_root_missing": True,
@@ -168,4 +174,7 @@ def refresh_live_event_inventories(
                 "message": str(error),
             })
 
-    return {"refreshed_count": len(refreshed), "events": refreshed, "errors": errors}
+    result = {"refreshed_count": len(refreshed), "events": refreshed, "errors": errors}
+    if event_id is not None:
+        result["snapshot"] = snapshot
+    return result

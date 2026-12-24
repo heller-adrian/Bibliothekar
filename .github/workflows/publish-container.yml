@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       qualified_image_run:
-        description: Successful image qualification run for the source merged into main
+        description: Successful image qualification run for the accepted release candidate
+        type: string
+        default: ''
+      stable_qa_run:
+        description: Successful full Backend QA for the stable integration commit
         type: string
         default: ''
       verify_existing_adoption_image:
@@ -39,6 +43,7 @@ jobs:
     uses: ./.github/workflows/publish-qualified-stable.yml
     with:
       qualified_image_run: ${{ inputs.qualified_image_run }}
+      stable_qa_run: ${{ inputs.stable_qa_run }}
 
   verify-existing-adoption-image:
     if: github.event_name == 'workflow_dispatch' && inputs.verify_existing_adoption_image
@@ -71,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$GITHUB_REF" in
-            refs/heads/patch/1.0.1-legacy-adoption|refs/heads/patch/1.1.1-media-families|refs/heads/patch/1.1.2-adoption-duplicate-family-targets|refs/heads/patch/1.1.2-rc2-xmp-family-adoption|refs/heads/patch/1.1.2-rc3-adoption-copies|refs/heads/patch/1.1.2-rc4-adoption-xmp|refs/heads/patch/1.1.2-rc5-adoption-recovery|refs/heads/patch/1.1.2-rc6-adoption-confirmation|refs/heads/patch/1.1.2-rc7-adoption-archive|refs/heads/patch/1.1.2-rc8-adoption-partners|refs/heads/patch/1.1.2-rc9-adoption-navigation|refs/heads/codex/1.1.3-archive-inventory)
+            refs/heads/patch/1.0.1-legacy-adoption|refs/heads/patch/1.1.1-media-families|refs/heads/patch/1.1.2-adoption-duplicate-family-targets|refs/heads/patch/1.1.2-rc2-xmp-family-adoption|refs/heads/patch/1.1.2-rc3-adoption-copies|refs/heads/patch/1.1.2-rc4-adoption-xmp|refs/heads/patch/1.1.2-rc5-adoption-recovery|refs/heads/patch/1.1.2-rc6-adoption-confirmation|refs/heads/patch/1.1.2-rc7-adoption-archive|refs/heads/patch/1.1.2-rc8-adoption-partners|refs/heads/patch/1.1.2-rc9-adoption-navigation|refs/heads/codex/1.1.3-archive-inventory|refs/heads/codex/1.1.4-project-folders)
               test "$GITHUB_EVENT_NAME" = 'workflow_dispatch'
               test "$GITHUB_REPOSITORY" = 'heller-adrian/Bibliothekar'
               [[ "$ADOPTION_QA_INPUT" =~ ^[0-9]+$ ]]
@@ -87,6 +92,7 @@ jobs:
               if [[ "$GITHUB_REF" == 'refs/heads/patch/1.1.2-rc8-adoption-partners' ]]; then release=v1.1.2-rc.8; fi
               if [[ "$GITHUB_REF" == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' ]]; then release=v1.1.2-rc.9; fi
               if [[ "$GITHUB_REF" == 'refs/heads/codex/1.1.3-archive-inventory' ]]; then release=v1.1.3-rc.9; fi
+              if [[ "$GITHUB_REF" == 'refs/heads/codex/1.1.4-project-folders' ]]; then release=v1.1.4-rc.2; fi
               refs="$(git ls-remote --tags origin "refs/tags/$release" "refs/tags/$release^{}")"
               if [[ "$release" == v1.1.3-rc.9 ]] && jq -e --arg tag "$release" '
                 .version == "1.1.3" and .release_tag == $tag and .qualification == "stable-only"
@@ -98,7 +104,7 @@ jobs:
                 echo "stable_only=true" >> "$GITHUB_OUTPUT"
               elif [[ -n "$refs" ]]; then
                 existing="$(awk 'END {print $1}' <<< "$refs")"
-                [[ "$release" == v1.1.2-rc.[23456789] || "$release" == v1.1.3-rc.9 ]] && test "$existing" = "$GITHUB_SHA" || {
+                [[ "$release" == v1.1.2-rc.[23456789] || "$release" == v1.1.3-rc.9 || "$release" == v1.1.4-rc.2 ]] && test "$existing" = "$GITHUB_SHA" || {
                   echo 'Release tag already exists on an unauthorized ref.' >&2
                   exit 1
                 }
@@ -119,7 +125,7 @@ jobs:
           esac
 
       - name: Verify full backend qualification for the exact release commit
-        if: github.ref == 'refs/heads/patch/1.0.1-legacy-adoption' || github.ref == 'refs/heads/patch/1.1.1-media-families' || github.ref == 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' || github.ref == 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' || github.ref == 'refs/heads/patch/1.1.2-rc3-adoption-copies' || github.ref == 'refs/heads/patch/1.1.2-rc4-adoption-xmp' || github.ref == 'refs/heads/patch/1.1.2-rc5-adoption-recovery' || github.ref == 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' || github.ref == 'refs/heads/patch/1.1.2-rc7-adoption-archive' || github.ref == 'refs/heads/patch/1.1.2-rc8-adoption-partners' || github.ref == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' || github.ref == 'refs/heads/codex/1.1.3-archive-inventory'
+        if: github.ref == 'refs/heads/patch/1.0.1-legacy-adoption' || github.ref == 'refs/heads/patch/1.1.1-media-families' || github.ref == 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' || github.ref == 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' || github.ref == 'refs/heads/patch/1.1.2-rc3-adoption-copies' || github.ref == 'refs/heads/patch/1.1.2-rc4-adoption-xmp' || github.ref == 'refs/heads/patch/1.1.2-rc5-adoption-recovery' || github.ref == 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' || github.ref == 'refs/heads/patch/1.1.2-rc7-adoption-archive' || github.ref == 'refs/heads/patch/1.1.2-rc8-adoption-partners' || github.ref == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' || github.ref == 'refs/heads/codex/1.1.3-archive-inventory' || github.ref == 'refs/heads/codex/1.1.4-project-folders'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -167,11 +173,11 @@ jobs:
         run: docker compose -f compose.example.yaml config -q
 
       - name: Install metadata regression dependency
-        if: github.ref != 'refs/heads/main' && github.ref != 'refs/heads/patch/1.0.1-legacy-adoption' && github.ref != 'refs/heads/patch/1.1.1-media-families' && github.ref != 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' && github.ref != 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' && github.ref != 'refs/heads/patch/1.1.2-rc3-adoption-copies' && github.ref != 'refs/heads/patch/1.1.2-rc4-adoption-xmp' && github.ref != 'refs/heads/patch/1.1.2-rc5-adoption-recovery' && github.ref != 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' && github.ref != 'refs/heads/patch/1.1.2-rc7-adoption-archive' && github.ref != 'refs/heads/patch/1.1.2-rc8-adoption-partners' && github.ref != 'refs/heads/patch/1.1.2-rc9-adoption-navigation' && github.ref != 'refs/heads/codex/1.1.3-archive-inventory'
+        if: github.ref != 'refs/heads/main' && github.ref != 'refs/heads/patch/1.0.1-legacy-adoption' && github.ref != 'refs/heads/patch/1.1.1-media-families' && github.ref != 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' && github.ref != 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' && github.ref != 'refs/heads/patch/1.1.2-rc3-adoption-copies' && github.ref != 'refs/heads/patch/1.1.2-rc4-adoption-xmp' && github.ref != 'refs/heads/patch/1.1.2-rc5-adoption-recovery' && github.ref != 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' && github.ref != 'refs/heads/patch/1.1.2-rc7-adoption-archive' && github.ref != 'refs/heads/patch/1.1.2-rc8-adoption-partners' && github.ref != 'refs/heads/patch/1.1.2-rc9-adoption-navigation' && github.ref != 'refs/heads/codex/1.1.3-archive-inventory' && github.ref != 'refs/heads/codex/1.1.4-project-folders'
         run: sudo apt-get update -qq && sudo apt-get install -y libimage-exiftool-perl
 
       - name: Complete QA before publishing
-        if: github.ref != 'refs/heads/main' && github.ref != 'refs/heads/patch/1.0.1-legacy-adoption' && github.ref != 'refs/heads/patch/1.1.1-media-families' && github.ref != 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' && github.ref != 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' && github.ref != 'refs/heads/patch/1.1.2-rc3-adoption-copies' && github.ref != 'refs/heads/patch/1.1.2-rc4-adoption-xmp' && github.ref != 'refs/heads/patch/1.1.2-rc5-adoption-recovery' && github.ref != 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' && github.ref != 'refs/heads/patch/1.1.2-rc7-adoption-archive' && github.ref != 'refs/heads/patch/1.1.2-rc8-adoption-partners' && github.ref != 'refs/heads/patch/1.1.2-rc9-adoption-navigation' && github.ref != 'refs/heads/codex/1.1.3-archive-inventory'
+        if: github.ref != 'refs/heads/main' && github.ref != 'refs/heads/patch/1.0.1-legacy-adoption' && github.ref != 'refs/heads/patch/1.1.1-media-families' && github.ref != 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' && github.ref != 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' && github.ref != 'refs/heads/patch/1.1.2-rc3-adoption-copies' && github.ref != 'refs/heads/patch/1.1.2-rc4-adoption-xmp' && github.ref != 'refs/heads/patch/1.1.2-rc5-adoption-recovery' && github.ref != 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' && github.ref != 'refs/heads/patch/1.1.2-rc7-adoption-archive' && github.ref != 'refs/heads/patch/1.1.2-rc8-adoption-partners' && github.ref != 'refs/heads/patch/1.1.2-rc9-adoption-navigation' && github.ref != 'refs/heads/codex/1.1.3-archive-inventory' && github.ref != 'refs/heads/codex/1.1.4-project-folders'
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: |
@@ -181,7 +187,7 @@ jobs:
           pytest -q -o addopts='' --junitxml=/tmp/bibliothekar-qa.xml tests/backend
 
       - name: Retain QA evidence
-        if: always() && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/patch/1.0.1-legacy-adoption' && github.ref != 'refs/heads/patch/1.1.1-media-families' && github.ref != 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' && github.ref != 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' && github.ref != 'refs/heads/patch/1.1.2-rc3-adoption-copies' && github.ref != 'refs/heads/patch/1.1.2-rc4-adoption-xmp' && github.ref != 'refs/heads/patch/1.1.2-rc5-adoption-recovery' && github.ref != 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' && github.ref != 'refs/heads/patch/1.1.2-rc7-adoption-archive' && github.ref != 'refs/heads/patch/1.1.2-rc8-adoption-partners' && github.ref != 'refs/heads/patch/1.1.2-rc9-adoption-navigation' && github.ref != 'refs/heads/codex/1.1.3-archive-inventory'
+        if: always() && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/patch/1.0.1-legacy-adoption' && github.ref != 'refs/heads/patch/1.1.1-media-families' && github.ref != 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' && github.ref != 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' && github.ref != 'refs/heads/patch/1.1.2-rc3-adoption-copies' && github.ref != 'refs/heads/patch/1.1.2-rc4-adoption-xmp' && github.ref != 'refs/heads/patch/1.1.2-rc5-adoption-recovery' && github.ref != 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' && github.ref != 'refs/heads/patch/1.1.2-rc7-adoption-archive' && github.ref != 'refs/heads/patch/1.1.2-rc8-adoption-partners' && github.ref != 'refs/heads/patch/1.1.2-rc9-adoption-navigation' && github.ref != 'refs/heads/codex/1.1.3-archive-inventory' && github.ref != 'refs/heads/codex/1.1.4-project-folders'
         uses: actions/upload-artifact@v4
         with:
           name: backend-qa
@@ -220,7 +226,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
-            type=raw,value=patch-${{ steps.version.outputs.version }}-${{ github.sha }},enable=${{ startsWith(github.ref, 'refs/heads/patch/') || github.ref_name == 'codex/1.1.3-archive-inventory' }}
+            type=raw,value=patch-${{ steps.version.outputs.version }}-${{ github.sha }},enable=${{ startsWith(github.ref, 'refs/heads/patch/') || github.ref_name == 'codex/1.1.3-archive-inventory' || github.ref_name == 'codex/1.1.4-project-folders' }}
 
       - name: Build and push image
         id: publish
@@ -237,7 +243,7 @@ jobs:
         run: echo '${{ steps.publish.outputs.digest }}' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify the immutable release candidate image with native ZFS
-        if: github.ref == 'refs/heads/patch/1.0.1-legacy-adoption' || github.ref == 'refs/heads/patch/1.1.1-media-families' || github.ref == 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' || github.ref == 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' || github.ref == 'refs/heads/patch/1.1.2-rc3-adoption-copies' || github.ref == 'refs/heads/patch/1.1.2-rc4-adoption-xmp' || github.ref == 'refs/heads/patch/1.1.2-rc5-adoption-recovery' || github.ref == 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' || github.ref == 'refs/heads/patch/1.1.2-rc7-adoption-archive' || github.ref == 'refs/heads/patch/1.1.2-rc8-adoption-partners' || github.ref == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' || github.ref == 'refs/heads/codex/1.1.3-archive-inventory'
+        if: github.ref == 'refs/heads/patch/1.0.1-legacy-adoption' || github.ref == 'refs/heads/patch/1.1.1-media-families' || github.ref == 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' || github.ref == 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' || github.ref == 'refs/heads/patch/1.1.2-rc3-adoption-copies' || github.ref == 'refs/heads/patch/1.1.2-rc4-adoption-xmp' || github.ref == 'refs/heads/patch/1.1.2-rc5-adoption-recovery' || github.ref == 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' || github.ref == 'refs/heads/patch/1.1.2-rc7-adoption-archive' || github.ref == 'refs/heads/patch/1.1.2-rc8-adoption-partners' || github.ref == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' || github.ref == 'refs/heads/codex/1.1.3-archive-inventory' || github.ref == 'refs/heads/codex/1.1.4-project-folders'
         shell: bash
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -295,6 +301,10 @@ jobs:
               test "$VERSION" = '1.1.3'
               release=v1.1.3-rc.9
               ;;
+            refs/heads/codex/1.1.4-project-folders)
+              test "$VERSION" = '1.1.4'
+              release=v1.1.4-rc.2
+              ;;
             *) exit 1 ;;
           esac
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
@@ -323,7 +333,7 @@ jobs:
             test "$(grep -Fxc 'Bound XMP reference and original/target SHA-256 verified on native ZFS.' "$evidence/container-smoke.log")" = 2
           fi
           if [[ "$profile_gates" == true ]]; then
-            bash qa/release/verify_profiles.sh "$evidence/container-smoke.log"
+            bash qa/release/verify_profiles.sh "$evidence/container-smoke.log" "$VERSION"
           fi
           qualified_tag="$release"
           if [[ "$QUALIFY_STABLE_ONLY" == true ]]; then qualified_tag="patch-$VERSION-$GITHUB_SHA"; fi
@@ -354,6 +364,15 @@ jobs:
           Tab navigation renders the version with the page. Folder previews show counts without reading import history, and the workspace backup picker skips checks used by the backup deletion controls. Storage admission and archive verification retain their existing checks.
           EOF
           fi
+          if [[ "$release" == v1.1.4-rc.2 ]]; then
+            cat >> "$evidence/release-notes.md" <<'EOF'
+
+          Project settings now follow the same layout as event and collection settings.
+          Projects have a green outline in the workspace toolbar. The task list links
+          to the selected project for applying and archiving, and the workspace
+          preview shows the folders observed in the live inventory.
+          EOF
+          fi
           if [[ "$QUALIFY_STABLE_ONLY" == true ]]; then
             echo 'Import acceptance and successful cancellation cleanup are shown once on the current page.' >> "$evidence/release-notes.md"
           fi
@@ -361,9 +380,9 @@ jobs:
       # Workflow-file changes require an authorized maintainer token when
       # tagging this commit. The workflow token builds and verifies the image.
       - uses: actions/upload-artifact@v4
-        if: github.ref == 'refs/heads/patch/1.0.1-legacy-adoption' || github.ref == 'refs/heads/patch/1.1.1-media-families' || github.ref == 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' || github.ref == 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' || github.ref == 'refs/heads/patch/1.1.2-rc3-adoption-copies' || github.ref == 'refs/heads/patch/1.1.2-rc4-adoption-xmp' || github.ref == 'refs/heads/patch/1.1.2-rc5-adoption-recovery' || github.ref == 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' || github.ref == 'refs/heads/patch/1.1.2-rc7-adoption-archive' || github.ref == 'refs/heads/patch/1.1.2-rc8-adoption-partners' || github.ref == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' || github.ref == 'refs/heads/codex/1.1.3-archive-inventory'
+        if: github.ref == 'refs/heads/patch/1.0.1-legacy-adoption' || github.ref == 'refs/heads/patch/1.1.1-media-families' || github.ref == 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' || github.ref == 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' || github.ref == 'refs/heads/patch/1.1.2-rc3-adoption-copies' || github.ref == 'refs/heads/patch/1.1.2-rc4-adoption-xmp' || github.ref == 'refs/heads/patch/1.1.2-rc5-adoption-recovery' || github.ref == 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' || github.ref == 'refs/heads/patch/1.1.2-rc7-adoption-archive' || github.ref == 'refs/heads/patch/1.1.2-rc8-adoption-partners' || github.ref == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' || github.ref == 'refs/heads/codex/1.1.3-archive-inventory' || github.ref == 'refs/heads/codex/1.1.4-project-folders'
         with:
-          name: ${{ github.ref_name == 'codex/1.1.3-archive-inventory' && 'archive-inventory-qualified-image' || github.ref_name == 'patch/1.1.2-rc9-adoption-navigation' && 'rc112-rc9-qualified-image' || github.ref_name == 'patch/1.1.2-rc8-adoption-partners' && 'rc112-rc8-qualified-image' || github.ref_name == 'patch/1.1.2-rc7-adoption-archive' && 'rc112-rc7-qualified-image' || github.ref_name == 'patch/1.1.2-rc6-adoption-confirmation' && 'rc112-rc6-qualified-image' || github.ref_name == 'patch/1.1.2-rc5-adoption-recovery' && 'rc112-rc5-qualified-image' || github.ref_name == 'patch/1.1.2-rc4-adoption-xmp' && 'rc112-rc4-qualified-image' || github.ref_name == 'patch/1.1.2-rc3-adoption-copies' && 'rc112-rc3-qualified-image' || github.ref_name == 'patch/1.1.2-rc2-xmp-family-adoption' && 'rc112-rc2-qualified-image' || github.ref_name == 'patch/1.1.2-adoption-duplicate-family-targets' && 'rc112-adoption-qualified-image' || (github.ref_name == 'patch/1.1.1-media-families' && 'rc112-qualified-image' || 'stable-1.1.0-qualified-image') }}
+          name: ${{ github.ref_name == 'codex/1.1.4-project-folders' && 'project-folders-qualified-image' || github.ref_name == 'codex/1.1.3-archive-inventory' && 'archive-inventory-qualified-image' || github.ref_name == 'patch/1.1.2-rc9-adoption-navigation' && 'rc112-rc9-qualified-image' || github.ref_name == 'patch/1.1.2-rc8-adoption-partners' && 'rc112-rc8-qualified-image' || github.ref_name == 'patch/1.1.2-rc7-adoption-archive' && 'rc112-rc7-qualified-image' || github.ref_name == 'patch/1.1.2-rc6-adoption-confirmation' && 'rc112-rc6-qualified-image' || github.ref_name == 'patch/1.1.2-rc5-adoption-recovery' && 'rc112-rc5-qualified-image' || github.ref_name == 'patch/1.1.2-rc4-adoption-xmp' && 'rc112-rc4-qualified-image' || github.ref_name == 'patch/1.1.2-rc3-adoption-copies' && 'rc112-rc3-qualified-image' || github.ref_name == 'patch/1.1.2-rc2-xmp-family-adoption' && 'rc112-rc2-qualified-image' || github.ref_name == 'patch/1.1.2-adoption-duplicate-family-targets' && 'rc112-adoption-qualified-image' || (github.ref_name == 'patch/1.1.1-media-families' && 'rc112-qualified-image' || 'stable-1.1.0-qualified-image') }}
           path: |
             ${{ runner.temp }}/adoption-qualification/qualified-image.json
             ${{ runner.temp }}/adoption-qualification/verified.json
@@ -373,7 +392,7 @@ jobs:
           retention-days: 30
 
       - name: Publish qualified release candidate
-        if: steps.release-ref.outputs.stable_only != 'true' && (github.ref == 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' || github.ref == 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' || github.ref == 'refs/heads/patch/1.1.2-rc3-adoption-copies' || github.ref == 'refs/heads/patch/1.1.2-rc4-adoption-xmp' || github.ref == 'refs/heads/patch/1.1.2-rc5-adoption-recovery' || github.ref == 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' || github.ref == 'refs/heads/patch/1.1.2-rc7-adoption-archive' || github.ref == 'refs/heads/patch/1.1.2-rc8-adoption-partners' || github.ref == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' || github.ref == 'refs/heads/codex/1.1.3-archive-inventory')
+        if: steps.release-ref.outputs.stable_only != 'true' && (github.ref == 'refs/heads/patch/1.1.2-adoption-duplicate-family-targets' || github.ref == 'refs/heads/patch/1.1.2-rc2-xmp-family-adoption' || github.ref == 'refs/heads/patch/1.1.2-rc3-adoption-copies' || github.ref == 'refs/heads/patch/1.1.2-rc4-adoption-xmp' || github.ref == 'refs/heads/patch/1.1.2-rc5-adoption-recovery' || github.ref == 'refs/heads/patch/1.1.2-rc6-adoption-confirmation' || github.ref == 'refs/heads/patch/1.1.2-rc7-adoption-archive' || github.ref == 'refs/heads/patch/1.1.2-rc8-adoption-partners' || github.ref == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' || github.ref == 'refs/heads/codex/1.1.3-archive-inventory' || github.ref == 'refs/heads/codex/1.1.4-project-folders')
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -391,6 +410,7 @@ jobs:
           if [[ "$GITHUB_REF" == 'refs/heads/patch/1.1.2-rc8-adoption-partners' ]]; then release=v1.1.2-rc.8; fi
           if [[ "$GITHUB_REF" == 'refs/heads/patch/1.1.2-rc9-adoption-navigation' ]]; then release=v1.1.2-rc.9; fi
           if [[ "$GITHUB_REF" == 'refs/heads/codex/1.1.3-archive-inventory' ]]; then release=v1.1.3-rc.9; fi
+          if [[ "$GITHUB_REF" == 'refs/heads/codex/1.1.4-project-folders' ]]; then release=v1.1.4-rc.2; fi
           image="$REGISTRY/$IMAGE_NAME"
           test "$GITHUB_EVENT_NAME" = 'workflow_dispatch'
           test "$GITHUB_REPOSITORY" = 'heller-adrian/Bibliothekar'

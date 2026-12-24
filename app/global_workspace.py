@@ -8,7 +8,7 @@ from typing import Any
 from app.database import database_connection, get_job, list_job_day_groups, list_job_time_segments, list_archive_change_reviews
 from app.event_access import event_family_rows, event_source_jobs
 from app.event_layout import ensure_event_layout_snapshot
-from app.planning import list_job_planning_overview, list_global_released_archive_groups
+from app.planning import RELEASED_ARCHIVE_FAMILY_PREDICATE, list_job_planning_overview, list_global_released_archive_groups
 
 
 def _event_counts(
@@ -90,6 +90,7 @@ def _visible_events(
     database_path: Path,
     selected_job_ids: set[str],
     workspace_path: Path | None = None,
+    excluded_released_families: frozenset[int] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     events: list[dict[str, Any]] = []
     groups: list[dict[str, Any]] = []
@@ -107,6 +108,21 @@ def _visible_events(
             )
         }
         visible_source_ids = selected_job_ids | adoption_jobs
+        # A returned family remains on the workspace even when its historical
+        # backup is archived and absent from the backup picker.
+        released_event_ids = {
+            str(row["event_id"])
+            for row in connection.execute(
+                f"""SELECT DISTINCT COALESCE(assigned.parent_event_id, assigned.id) AS event_id,
+                                    marker.family_id
+                    FROM released_free_families marker
+                    JOIN file_families ff ON ff.id=marker.family_id
+                    JOIN event_assignments ea ON ea.family_id=ff.id
+                    JOIN events assigned ON assigned.id=ea.event_id
+                    WHERE {RELEASED_ARCHIVE_FAMILY_PREDICATE}"""
+            )
+            if int(row["family_id"]) not in excluded_released_families
+        }
         for raw in roots:
             event = dict(raw)
             event_id = str(event["id"])
@@ -114,7 +130,7 @@ def _visible_events(
             source_ids = {str(row["job_id"]) for row in source_rows}
             if not source_ids:
                 source_ids = {str(event["job_id"])}
-            if source_ids.isdisjoint(visible_source_ids):
+            if source_ids.isdisjoint(visible_source_ids) and event_id not in released_event_ids:
                 continue
             family_rows = event_family_rows(connection, event_id)
             counts = _event_counts(
@@ -190,6 +206,7 @@ def _visible_events(
                 "end_datetime": str(event["end_datetime"]),
                 "status": str(event["status"]),
                 "event_kind": str(event["event_kind"]),
+                "project_anchor_date": event["project_anchor_date"],
                 "preserve_day_folders": bool(event["preserve_day_folders"]),
                 "folder_layout": folder_layout,
                 "resort_required": bool(event["resort_required"]),
@@ -304,10 +321,12 @@ def build_global_workspace_summary(
         time_segments.extend({**dict(row), "job_id": job_id} for row in list_job_time_segments(database_path, job_id))
         reviews.extend(dict(row) for row in list_archive_change_reviews(database_path, job_id))
 
+    excluded_released_families = frozenset().union(*(excluded_family_ids_by_job or {}).values())
     events, event_groups = _visible_events(
         database_path,
         selected,
         workspace_path=workspace_path,
+        excluded_released_families=excluded_released_families,
     )
     # Display count from committed correction state, never total minus review.
     with database_connection(database_path) as connection:
@@ -327,7 +346,7 @@ def build_global_workspace_summary(
 
     released = list_global_released_archive_groups(
         database_path,
-        excluded_family_ids=set().union(*(excluded_family_ids_by_job or {}).values()),
+        excluded_family_ids=excluded_released_families,
         workspace_path=workspace_path,
     )
     visible_media = [*timeline, *released]

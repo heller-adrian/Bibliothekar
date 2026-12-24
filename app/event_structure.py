@@ -5,10 +5,14 @@ from datetime import date, time
 
 from app.event_naming import (
     DEFAULT_EVENT_NAMING,
+    EventNamingError,
+    event_folder_year,
     naming_snapshot_for_new_event,
     normalize_event_naming,
     render_event_folder_name,
     render_no_event_folder_name,
+    project_name,
+    render_project_folder_name,
 )
 
 
@@ -192,6 +196,7 @@ def _build_no_event_preview(
     payload: dict[str, Any],
     available_families: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    is_project = payload.get("project") is True
     if payload.get("subevents") or payload.get("child_segments"):
         raise EventPreviewError("„Ohne Ereignis“ besitzt keine semantischen Unterereignisse.")
     from app.event_timeline import normalize_no_event_segments, EventTimelineError
@@ -201,7 +206,7 @@ def _build_no_event_preview(
         raise EventPreviewError(str(exc)) from exc
 
     months = {str(segment["day_key"])[:7] for segment in segments}
-    if len(months) != 1:
+    if not is_project and len(months) != 1:
         raise EventPreviewError(
             "„Ohne Ereignis“ darf nur Tage und Zeitsegmente innerhalb eines Kalendermonats enthalten. "
             "Bitte für jeden Monat eine eigene Sammlung anlegen."
@@ -232,7 +237,19 @@ def _build_no_event_preview(
     selected_file_count = sum(int(f.get("file_count", 0)) for f in candidate_families)
     start_date = segments[0]["day_key"]
     end_date = segments[-1]["day_key"]
-    if str(naming.get("mode") or "") == "locked":
+    project_anchor_date = None
+    if is_project:
+        project_anchor_date = payload.get("project_anchor_date") or start_date
+        if not payload.get("project_anchor_date") and not naming["project_enabled"]:
+            raise EventPreviewError("Projektordner sind für diese Bibliothek deaktiviert.")
+        try:
+            no_event_label = project_name(payload.get("event_name"))
+            parent_folder = render_project_folder_name(no_event_label, project_anchor_date, naming)
+        except EventNamingError as error:
+            raise EventPreviewError(str(error)) from error
+        if no_event_label == payload.get("stored_project_name") and payload.get("stored_project_folder"):
+            parent_folder = payload["stored_project_folder"]
+    elif str(naming.get("mode") or "") == "locked":
         parent_folder = str(naming.get("locked_folder_name") or "").strip()
         if not parent_folder:
             parent_folder = render_no_event_folder_name(month_key, normalize_event_naming({}))
@@ -251,7 +268,7 @@ def _build_no_event_preview(
         if day not in segment_days:
             segment_days.append(day)
     lines = render_structure(
-        start_date[:4],
+        event_folder_year({"start_date": start_date, "project_anchor_date": project_anchor_date}),
         parent_folder,
         segment_days,
         (),
@@ -265,7 +282,8 @@ def _build_no_event_preview(
 
     return {
         "event_kind": "no_event",
-        "event_name": parent_folder,
+        "event_name": no_event_label if is_project else parent_folder,
+        **({"project_anchor_date": project_anchor_date} if is_project else {}),
         "parent_folder": parent_folder,
         "child_folder": None,
         "child_event_name": None,
@@ -316,7 +334,9 @@ def build_event_preview(
             "Unbekannte Ereignisart."
         )
 
-    if event_kind == "no_event" and payload.get("no_event_segments"):
+    if payload.get("project") and event_kind != "no_event":
+        raise EventPreviewError("Ein Projektordner benötigt Tagessegmente.")
+    if event_kind == "no_event" and (payload.get("no_event_segments") or payload.get("project")):
         return _build_no_event_preview(payload, available_families)
 
     start_date = _validate_date(

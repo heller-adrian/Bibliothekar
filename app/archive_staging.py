@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.event_naming import event_folder_year
 from app.root_operations import protect, validate_active_roots
 
 
@@ -314,7 +315,7 @@ def _preview_child_folders(preview: dict[str, Any]) -> list[str]:
 
 
 def _target_root(preview: dict[str, Any]) -> PurePosixPath:
-    year = _safe_component(str(preview.get("start_date") or "")[:4], "Jahr")
+    year = _safe_component(event_folder_year(preview), "Jahr")
     parent = _safe_component(preview.get("parent_folder"), "Ereignisordner")
     return PurePosixPath(year, parent)
 
@@ -433,13 +434,13 @@ def _target_directories_for_change(preview, plan):
 def _current_event_root(database_path: Path, event_id: str) -> PurePosixPath:
     with database_connection(database_path) as connection:
         event = connection.execute(
-            "SELECT start_datetime,folder_name FROM events WHERE id=?",
+            "SELECT start_datetime,folder_name,project_anchor_date FROM events WHERE id=?",
             (event_id,),
         ).fetchone()
     if event is None:
         raise ArchiveStagingError("Archiviertes Ereignis wurde nicht gefunden.")
     return PurePosixPath(
-        _safe_component(str(event["start_datetime"] or "")[:4], "Archivjahr"),
+        _safe_component(event_folder_year(event), "Archivjahr"),
         _safe_component(str(event["folder_name"] or ""), "Archiv-Ereignisordner"),
     )
 
@@ -735,6 +736,9 @@ def _request_preview_and_plan(
         ).fetchone()
         if cr_row is None:
             raise ArchiveStagingError("Änderungsauftrag wurde nicht gefunden.")
+        event = connection.execute(
+            "SELECT project_anchor_date FROM events WHERE id=?", (cr_row["event_id"],)
+        ).fetchone()
         snapshot = connection.execute(
             "SELECT * FROM event_folder_layouts WHERE event_id=?", (cr_row["event_id"],)
         ).fetchone()
@@ -763,6 +767,7 @@ def _request_preview_and_plan(
     except Exception:
         subevents = []
     preview = {
+        "project_anchor_date": event["project_anchor_date"] if event is not None else None,
         "event_kind": str(cr.get("event_kind") or "event"),
         "parent_folder": str(cr.get("parent_folder") or ""),
         "child_folder": cr.get("child_folder"),

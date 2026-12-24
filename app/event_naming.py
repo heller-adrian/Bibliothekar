@@ -46,6 +46,16 @@ class EventNamingError(ValueError):
     pass
 
 
+PROJECT_NAMING_DEFAULTS = {
+    "project_enabled": False,
+    "project_label": "Project",
+    "project_include_label": True,
+    "project_include_year": False,
+    "project_include_month": False,
+    "project_include_day": False,
+}
+
+
 def _clean_component(value: Any, *, field: str) -> str:
     text = " ".join(str(value or "").split()).strip()
     if (
@@ -143,6 +153,7 @@ def normalize_event_naming(value: Any) -> dict[str, Any]:
         "subevent_prefix_enabled": bool(
             raw.get("subevent_prefix_enabled", prefix_default)
         ),
+        **normalize_project_naming(raw),
     }
 
     # Preserve the old key only when it already exists. This freezes 0.43.0
@@ -334,6 +345,70 @@ def render_no_event_folder_name(month_key: str, naming: Any) -> str:
         raise EventNamingError("Ungültiger Monat für Sammelordner.")
     date_part = month if normalized["no_event_include_year"] else month[5:7]
     return f"{date_part} - {normalized['no_event_label']}"
+
+
+def normalize_project_naming(raw: dict[str, Any]) -> dict[str, Any]:
+    settings = {}
+    for key, default in PROJECT_NAMING_DEFAULTS.items():
+        value = raw.get(key, default)
+        if type(value) is not type(default):
+            raise EventNamingError(f"Ungültige Projektordner-Einstellung: {key}")
+        settings[key] = value
+    settings["project_label"] = _clean_component(settings["project_label"], field="Projektzusatz")
+    return settings
+
+
+def project_name(value: Any) -> str:
+    if not isinstance(value, str):
+        raise EventNamingError("Projektname fehlt.")
+    return _clean_component(value, field="Projektname")
+
+
+def render_project_folder_name(name: str, anchor: str, naming: dict[str, Any]) -> str:
+    from datetime import date
+    from app.event_structure import _clean_name
+
+    try:
+        day = date.fromisoformat(anchor)
+    except (ValueError, TypeError) as error:
+        raise EventNamingError("Ungültiges Ankerdatum für Projektordner.") from error
+    if day.isoformat() != anchor:
+        raise EventNamingError("Ungültiges Ankerdatum für Projektordner.")
+    options = normalize_project_naming(naming)
+    date_parts = [
+        part for key, part in zip(("year", "month", "day"), anchor.split("-"))
+        if options[f"project_include_{key}"]
+    ]
+    label = options["project_label"] if options["project_include_label"] else ""
+    _clean_name(name, "Projektname")
+    if label:
+        _clean_name(label, "Projektzusatz")
+    folder = " - ".join(part for part in ("-".join(date_parts), label, project_name(name)) if part)
+    if len(folder.encode("utf-8")) > 255:
+        raise EventNamingError("Der Projektordnername ist zu lang.")
+    return folder
+
+
+def event_folder_year(event: Any) -> str:
+    values = dict(event)
+    return str(values.get("project_anchor_date") or values.get("start_datetime") or values.get("start_date") or "")[:4]
+
+
+def assert_project_folder_available(connection, preview: dict[str, Any], *, exclude_event_id: str = "") -> None:
+    if not preview.get("project_anchor_date"):
+        return
+    from app.legacy_adoption_paths import target_key
+
+    year = event_folder_year(preview)
+    folder = target_key(preview["parent_folder"])
+    rows = connection.execute(
+        """SELECT folder_name FROM events WHERE parent_event_id IS NULL AND id<>?
+           AND status IN ('draft','planned','applied','archived')
+           AND substr(COALESCE(project_anchor_date,start_datetime),1,4)=?""",
+        (exclude_event_id, year),
+    )
+    if any(target_key(row["folder_name"]) == folder for row in rows):
+        raise EventNamingError("Der Projektordner ist bereits belegt.")
 
 
 def legacy_naming_for_existing_event(

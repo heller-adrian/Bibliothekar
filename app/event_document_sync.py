@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.event_document import (
     build_event_document_from_db,
@@ -98,7 +99,7 @@ def sync_event_document_task(
                 )
             ev = document["event"]
             document_path = event_document_path(
-                workspace_root, str(ev["start_date"])[:4],
+                workspace_root, event_folder_year(ev),
                 str(ev["folder_name"]),
             )
             if not document_path.parent.is_dir():

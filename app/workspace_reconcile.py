@@ -7,6 +7,7 @@ physisch verändert; sie werden als manueller Anteil gemeldet.
 """
 from __future__ import annotations
 
+from app.event_naming import event_folder_year
 from app.root_operations import protect, validate_active_roots
 
 
@@ -326,7 +327,7 @@ def build_workspace_reconcile_plan(database_path: Path, job_id: str, anchor_even
         event_info = dict(p.get("event") or {})
         eid=str(event_info.get('id') or '')
         target_root_raw = str(p.get("target_root") or "")
-        year = str(event_info.get("start_datetime") or "")[:4]
+        year = event_folder_year(event_info)
         physical_parts = [str(part) for part in (event_info.get("physical_folder_parts") or []) if str(part)]
         if not physical_parts and event_info.get("folder_name"):
             physical_parts = [str(event_info.get("folder_name"))]

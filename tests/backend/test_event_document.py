@@ -117,6 +117,7 @@ def test_event_document_matches_db(test_env):
     assert not event_document_matches_db(db, ws, job_id, event_id, {"event": {"id": event_id}})["ok"]
     doc = build_event_document_from_db(db, ws, job_id, event_id)
     assert doc['document_version'] == 3
+    assert 'project_anchor_date' not in doc['event']
 
     result = event_document_matches_db(db, ws, job_id, event_id, doc)
     assert result["ok"] is True

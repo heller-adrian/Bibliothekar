@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.archive_locations import archive_name_key, archive_target_lookup, resolve_archived_file_relative_path, ArchiveLocationError
 from app.filename_collisions import numbered_stem
@@ -224,7 +225,7 @@ def _compute_event_plan(
     from app.physical_state import organization_path_for_event_relative
 
     layout_explicit = bool(preview.get("_folder_layout_explicit"))
-    current_root = PurePosixPath(str(event["start_datetime"])[:4], str(event["folder_name"]))
+    current_root = PurePosixPath(event_folder_year(event), str(event["folder_name"]))
     configured_exports = layout_role_paths(current_layout_state["layout"], "export")
     requested_layout_state: dict[str, Any] | None = None
     if layout_explicit:
@@ -273,7 +274,7 @@ def _compute_event_plan(
         normalized_child_segments=[{**s,'folder':s['folder_name']} for s in normalized_child_segments]
     preserve_day_folders = bool(preview.get("preserve_day_folders"))
     start_date = str(preview.get("start_date") or str(event["start_datetime"] or "")[:10])
-    year = start_date[:4]
+    year = event_folder_year({"start_date": start_date, "project_anchor_date": event["project_anchor_date"]})
     if len(year) != 4 or not year.isdigit():
         raise EventChangeRequestError("Aus dem neuen Ereignisbeginn konnte kein Jahr ermittelt werden.")
     if not parent_folder:
@@ -1065,6 +1066,8 @@ def propose_event_change(
     # ChangeRequest erstellen
     with database_connection(database_path) as connection:
         connection.execute('BEGIN IMMEDIATE')
+        from app.event_naming import assert_project_folder_available
+        assert_project_folder_available(connection, preview, exclude_event_id=event_id)
         if guided_structure_change_id:
             from app.event_structure_changes import validate_guided_structure_edit
             validate_guided_structure_edit(

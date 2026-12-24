@@ -14,6 +14,7 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.event_inventory import scan_event_inventory
 from app.root_operations import validate_active_roots
@@ -139,7 +140,7 @@ def verify_archived_structure_undo(
         ).fetchone()
         if event is None or event["status"] != "archived":
             raise EventStructureChangeError("The archived event is no longer available.")
-        year = str(event["start_datetime"])[:4]
+        year = event_folder_year(event)
         folder = str(event["folder_name"])
         event_name = str(event["name"])
     # These paths come from the stored event identity, not a user supplied path.

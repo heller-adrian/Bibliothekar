@@ -1193,6 +1193,7 @@ function renderDraft(host) {
   toolbar.append(
     action("+ Ereignis",()=>eventEditor(undefined,"event"),true),
     action("+ Sammelordner ohne Ereignis",()=>eventEditor(undefined,"no_event")),
+    ...(job.project_enabled?[action("+ Projekt",()=>eventEditor(undefined,"project"))]:[]),
     action("Alle auswählen",()=>{for(const row of dayRows)selectedDays.add(segmentKey(row));renderDays();}),
     action("Auswahl aufheben",()=>{
       requireSaved($("families"));
@@ -1938,9 +1939,9 @@ function showDraftEvents() {
     .sort((a,b)=>(a.stats?.start||"").localeCompare(b.stats?.start||""));
   for(const {item,index,stats} of visible.slice(0,draftPage)){
     const row=node("details",undefined,"adoption-event-card");
-    const kind=item.existing_id?"Archivereignis ergänzen":item.event_kind==="no_event"?"Sammelordner ohne Ereignis":"Neues Ereignis";
+    const kind=item.existing_id?"Archivereignis ergänzen":item.project_key?"Projektordner":item.event_kind==="no_event"?"Sammelordner ohne Ereignis":"Neues Ereignis";
     const summary=node("summary");
-    const name=item.event_kind==="no_event" ? stats?.folder_name : item.name;
+    const name=item.event_kind==="no_event" && !item.project_key ? stats?.folder_name : item.name;
     const title=node("strong",name||kind);
     if(name)title.dataset.bkPreserveLanguage="";
     summary.append(title);
@@ -2014,13 +2015,16 @@ function eventEditor(index, newKind="event") {
   requireSaved($("event-editor"));
   const dialog=$("event-editor");
   const item=draft.events[index] || {};
-  const kind=item.event_kind || newKind;
+  const project=Boolean(item.project_key) || newKind==="project";
+  const projectKey=project ? item.project_key || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte=>byte.toString(16).padStart(2,"0")).join("") : null;
+  const kind=project ? "no_event" : item.event_kind || newKind;
   const isEvent=kind==="event";
   const selected=freeSegments.filter(segment=>selectedDays.has(segmentKey(segment)));
   const form=node("div",undefined,"stack");
   watchDraft(form);
   const edited=()=>form.dispatchEvent(new Event("input"));
-  const title=node("h3",index===undefined?(isEvent?"Neues Ereignis":"Sammelordner ohne Ereignis"):"Entwurf bearbeiten");
+  const title=node("h3",index===undefined?(project?"Projekt erstellen":isEvent?"Neues Ereignis":"Sammelordner ohne Ereignis"):"Entwurf bearbeiten");
   title.id="event-editor-title";
   const message=node("p");message.id="editor-message";message.setAttribute("role","status");
   form.append(title);
@@ -2105,6 +2109,8 @@ function eventEditor(index, newKind="event") {
         children:[...children.children].map(row=>row.childValues())};
     };
   }else{
+    const [nameWrap,name]=field("Projektname","text",item.name);
+    if(project){form.append(nameWrap);firstInput=name;}
     const segments=node("div",undefined,"stack");
     function addSegment(segment={}) {
       const row=node("div",undefined,"inline");
@@ -2125,10 +2131,10 @@ function eventEditor(index, newKind="event") {
       firstInput ??= input;
     }
     form.append(line("Lasse beide Uhrzeiten leer, um den ganzen Tag zu übernehmen."));
-    if(index===undefined)form.append(line("Für jeden Monat mit ausgewählten Tagen wird ein Sammelordner angelegt."));
+    if(index===undefined&&!project)form.append(line("Für jeden Monat mit ausgewählten Tagen wird ein Sammelordner angelegt."));
     const segmentActions=node("div",undefined,"inline");
     segmentActions.append(action("Tag oder Zeitabschnitt hinzufügen",()=>{addSegment().focus();edited();}));
-    const sameMonth=index===undefined?[]:selected.filter(part=>part.day_key.slice(0,7)===initial[0]?.day_key.slice(0,7));
+    const sameMonth=index===undefined?[]:selected.filter(part=>project||part.day_key.slice(0,7)===initial[0]?.day_key.slice(0,7));
     if(sameMonth.length){
       const appendSelection=action("Ausgewählte freie Abschnitte hinzufügen",()=>{
         for(const part of sameMonth)addSegment(part);
@@ -2140,7 +2146,9 @@ function eventEditor(index, newKind="event") {
     form.append(segments,segmentActions);
     fields=()=>{
       if(!segments.children.length)throw new Error("Mindestens ein Zeitabschnitt fehlt.");
-      return {segments:[...segments.children].map(row=>row.segmentValue())};
+      if(project&&!name.value.trim())throw new Error("Projektname fehlt.");
+      return {segments:[...segments.children].map(row=>row.segmentValue()),
+        ...(project?{name:name.value.trim(),project_key:projectKey}:{})};
     };
   }
   const controls=node("div",undefined,"inline editor-actions");
@@ -2153,7 +2161,7 @@ function eventEditor(index, newKind="event") {
       layout={...job.layout_default,...layout,mode:"custom",structure_enabled:parentFolders.checked};
     }
     const value={event_kind:kind,preserve_day_folders:keep.checked,folder_layout:layout,...fields()};
-    if(isEvent || index!==undefined)return [value];
+    if(isEvent || project || index!==undefined)return [value];
     const months=new Map();
     for(const segment of value.segments){
       const month=segment.day_key.slice(0,7);

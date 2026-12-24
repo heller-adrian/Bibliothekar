@@ -1802,6 +1802,22 @@ EVENT_PREFERENCES_CSS = r"""
   white-space:nowrap;
   font-size:.92rem;
 }
+#bk-project-settings > summary { display:grid; grid-template-columns:minmax(0, 1fr) auto minmax(0, 1fr); }
+#bk-project-settings > summary::before { justify-self:start; }
+#bk-project-settings > summary > span:last-child { color:var(--bk-muted); font-weight:600; }
+.bk-project-settings-fields {
+  display:grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items:center;
+  gap:6px 12px;
+}
+.bk-project-settings-fields .bk-project-enabled { justify-self:end; }
+.bk-project-settings-fields input[type="text"] { grid-column:1 / -1; }
+.bk-project-options { display:flex; flex-wrap:wrap; gap:9px 16px; margin-top:12px; }
+@media (max-width:480px) {
+  .bk-project-settings-fields { grid-template-columns:minmax(0, 1fr); }
+  .bk-project-settings-fields .bk-project-enabled { grid-row:1; justify-self:start; margin-bottom:4px; }
+}
 #bk-event-naming-settings input[type="checkbox"],
 .bk-compact-toggle input[type="checkbox"] {
   width:18px !important;
@@ -3913,6 +3929,8 @@ function bkEventPreferences(bkJson, bkEscape) {
   const eventNamingSettings = document.getElementById("bk-event-naming-settings");
   let savedNaming = null;
   let savedLayout = null;
+  const projectFields = ["enabled", "include_label", "include_year", "include_month", "include_day"];
+  const projectField = key => document.getElementById("bk-project-" + key.replaceAll("_", "-"));
 
   function bkRenderEventNaming(data) {
     if (!eventNamingSettings || !data) return;
@@ -3934,6 +3952,8 @@ function bkEventPreferences(bkJson, bkEscape) {
     if(subeventYear)subeventYear.checked=Boolean(data.subevent_include_year);
     if(subeventTime)subeventTime.checked=Boolean(data.subevent_include_time);
     if(subeventEnabled)subeventEnabled.checked=data.subevent_prefix_enabled!==false;
+    for (const key of projectFields) projectField(key).checked = data["project_"+key] ?? (key==="include_label");
+    projectField("label").value = data.project_label ?? "Project";
     bkUpdateSettingsPreview();
   }
 
@@ -4000,11 +4020,16 @@ function bkEventPreferences(bkJson, bkEscape) {
     }
     const subevent=(subeventEnabled ? subeventPart+" - " : "")+(englishExample?"City visit":"Stadtbesuch");
     const collection=(collectionYear?"2026-07":"07")+" - "+label;
+    const projectDate=["year","month","day"].flatMap((key,index)=>
+      projectField("include_"+key).checked ? [["2026","07","20"][index]] : []).join("-");
+    const projectLabel=projectField("include_label").checked ? projectField("label").value.trim() : "";
+    const project=[projectDate,projectLabel,englishExample?"Coastal film":"Küstenfilm"].filter(Boolean).join(" - ");
 
     preview.innerHTML=
       '<div class="bk-settings-preview-grid">'
       +'<div class="bk-settings-preview-case"><strong>Normales Ereignis</strong><pre>'+bkEscape(bkPreviewStructure(normal,subevent))+'</pre></div>'
       +'<div class="bk-settings-preview-case"><strong>Sammelordner</strong><pre>'+bkEscape(bkPreviewStructure(collection))+'</pre></div>'
+      +(projectField("enabled").checked ? '<div class="bk-settings-preview-case"><strong>Projektordner</strong><pre>'+bkEscape(bkPreviewStructure(project))+'</pre></div>' : '')
       +'</div>';
   }
   window.addEventListener("bk-language-changed", bkUpdateSettingsPreview);
@@ -4012,6 +4037,7 @@ function bkEventPreferences(bkJson, bkEscape) {
     document.getElementById(id)?.addEventListener("input",bkUpdateSettingsPreview);
     document.getElementById(id)?.addEventListener("change",bkUpdateSettingsPreview);
   });
+  [...projectFields,"label"].forEach(key=>projectField(key)?.addEventListener("input",bkUpdateSettingsPreview));
   function namingValues() {
     return {
       no_event_label:document.getElementById("bk-no-event-label")?.value||"",
@@ -4023,6 +4049,8 @@ function bkEventPreferences(bkJson, bkEscape) {
       subevent_include_year:Boolean(document.getElementById("bk-subevent-include-year")?.checked),
       subevent_include_time:Boolean(document.getElementById("bk-subevent-include-time")?.checked),
       subevent_prefix_enabled:Boolean(document.getElementById("bk-subevent-prefix-enabled")?.checked),
+      ...Object.fromEntries(projectFields.map(key=>["project_"+key,Boolean(projectField(key)?.checked)])),
+      project_label:projectField("label")?.value||"Project",
     };
   }
 
@@ -4075,7 +4103,8 @@ function bkEventPreferences(bkJson, bkEscape) {
     if(!savedNaming)return;
     const values = namingValues();
     const data = await put(namingURL, values);
-    const expected = {...values,no_event_label:values.no_event_label.trim().replace(/\s+/g," ")};
+    const expected = {...values,no_event_label:values.no_event_label.trim().replace(/\s+/g," "),
+      project_label:values.project_label.trim().replace(/\s+/g," ")};
     requireSaved(sameNaming(expected, data));
     setNaming(data);
     document.dispatchEvent(new CustomEvent("bibliothekar:event-naming-updated",{detail:data}));
@@ -4118,7 +4147,7 @@ function bkEventPreferences(bkJson, bkEscape) {
     namingStatus.textContent="Wird gespeichert …";
     try {
       await saveAndVerify();
-      namingStatus.textContent="Gespeichert. Die Einstellung gilt nur für neue Ereignisse, Unterereignisse und Sammelordner.";
+      namingStatus.textContent="Gespeichert. Die Einstellung gilt nur für neue Ereignisse, Unterereignisse, Sammelordner und Projektordner.";
     } catch(error) {
       namingStatus.textContent=error.message;
     }
@@ -4181,6 +4210,24 @@ EVENT_PREFERENCES_MARKUP = r"""
             <label style="display:grid;gap:6px"><span>Bezeichnung für Sammelordner</span><input id="bk-no-event-label" value="Ohne Ereignis"></label>
             <label class="bk-compact-toggle" style="margin-top:10px"><input id="bk-no-event-include-year" type="checkbox"> <span>Jahr einbeziehen</span></label>
             <div class="bk-language-note">Sammelordner werden monatsweise gebildet. Von–bis und Uhrzeit gehören deshalb nicht in ihre Ordnerbenennung.</div>
+          </div>
+        </details>
+
+        <details class="bk-settings-card" id="bk-project-settings">
+          <summary><span>Projektordner</span><span>Standard „Project“</span></summary>
+          <div class="bk-settings-card-body">
+            <div class="bk-project-settings-fields">
+              <label for="bk-project-label">Projektzusatz</label>
+              <label class="bk-compact-toggle bk-project-enabled"><input id="bk-project-enabled" type="checkbox"> <span>Projektordner verwenden</span></label>
+              <input id="bk-project-label" type="text" value="Project">
+            </div>
+            <div class="bk-project-options">
+              <label class="bk-compact-toggle"><input id="bk-project-include-label" type="checkbox" checked> <span>Projektzusatz verwenden</span></label>
+              <label class="bk-compact-toggle"><input id="bk-project-include-year" type="checkbox"> <span>Jahr einbeziehen</span></label>
+              <label class="bk-compact-toggle"><input id="bk-project-include-month" type="checkbox"> <span>Monat einbeziehen</span></label>
+              <label class="bk-compact-toggle"><input id="bk-project-include-day" type="checkbox"> <span>Tag einbeziehen</span></label>
+            </div>
+            <div class="bk-language-note">Der erste Aufnahmetag bei der Anlage bestimmt das Datum im Ordnernamen.</div>
           </div>
         </details>
 

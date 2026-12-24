@@ -58,8 +58,9 @@ def _safe_relative(value: str) -> PurePosixPath:
 
 
 def event_root_relative(event: dict[str, Any]) -> PurePosixPath:
-    start = str(event.get("start_datetime") or "")
-    year = start[:4]
+    from app.event_naming import event_folder_year
+
+    year = event_folder_year(event)
     folder = str(event.get("folder_name") or "").strip()
     if len(year) != 4 or not year.isdigit() or not folder:
         raise EventInventoryError(

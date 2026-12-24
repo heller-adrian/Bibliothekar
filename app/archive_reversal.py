@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from app.event_naming import event_folder_year
 from app.root_operations import protect, validate_active_roots
 
 
@@ -197,7 +198,7 @@ def prepare_reversal_baseline(
         return _read_baseline(workspace_path, cr_id)
 
     cr, event, request_rows = _request_context(database_path, cr_id)
-    original_year = str(event.get("start_datetime") or cr.get("start_date") or "")[:4]
+    original_year = event_folder_year({**event, "start_date": cr.get("start_date")})
     original_folder = str(event.get("folder_name") or "").strip()
     if not original_year or not original_folder:
         raise ArchiveReversalError("Der ursprüngliche Ereignisordner ist nicht eindeutig.")
@@ -206,7 +207,7 @@ def prepare_reversal_baseline(
     if not original_abs.is_dir() or original_abs.is_symlink():
         raise ArchiveReversalError("Der ursprüngliche Ereignisordner ist nicht sicher lesbar.")
 
-    target_year = str(cr.get("start_date") or original_year)[:4] or original_year
+    target_year = event_folder_year({"start_date": cr.get("start_date") or original_year, "project_anchor_date": event.get("project_anchor_date")})
     target_root = PurePosixPath(target_year, str(cr.get("parent_folder") or original_folder)).as_posix()
     absent_targets = []
     try:

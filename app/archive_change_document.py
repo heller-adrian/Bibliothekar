@@ -13,6 +13,7 @@ from typing import Any
 import hashlib
 import json
 
+from app.event_naming import event_folder_year
 from app.database import database_connection
 from app.event_document import EVENT_DOCUMENT_FILENAME, EVENT_DOCUMENT_VERSION
 from app.structure_view import render_structure
@@ -244,7 +245,7 @@ def build_projected_archive_event_document(
         {**child, "day_keys": sorted(child_days.get(str(child["id"]), set()))}
         for child in children
     ]
-    year = str(cr.get("start_date") or start_datetime)[:4]
+    year = event_folder_year({"start_datetime": start_datetime, "project_anchor_date": event.get("project_anchor_date")})
     folder_name = str(cr.get("parent_folder") or "")
     target_leaves = _loads(cr.get("target_leaf_layouts_json"), [])
     structure_lines = render_structure(
@@ -279,6 +280,7 @@ def build_projected_archive_event_document(
             "id": str(event["id"]),
             "name": str(cr.get("event_name") or event.get("name") or ""),
             "event_kind": str(cr.get("event_kind") or event.get("event_kind") or "event"),
+            **({"project_anchor_date": event["project_anchor_date"]} if event.get("project_anchor_date") else {}),
             "start_date": start_datetime[:10],
             "end_date": end_datetime[:10],
             "start_datetime": start_datetime,
@@ -318,7 +320,7 @@ def projected_archive_event_document_spec(database_path, cr_id: str) -> dict[str
     encoded = payload.encode("utf-8")
     event = document["event"]
     target = PurePosixPath(
-        str(event["start_date"])[:4],
+        event_folder_year(event),
         str(event["folder_name"]),
         EVENT_DOCUMENT_FILENAME,
     ).as_posix()

@@ -12,6 +12,7 @@ from app.database import (
     initialize_database,
 )
 from app.event_layout import ensure_event_layout_snapshot, update_event_layout
+from app.global_workspace import build_global_workspace_summary
 from app.planning import list_global_released_archive_groups, list_job_planning_overview
 from app.sort_plan import build_event_sort_plan
 from app.workspace_layout import ensure_workspace_layout, shared_work_root
@@ -153,8 +154,19 @@ def test_0286_deleting_planned_event_restores_archive_release_marker(tmp_path: P
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"camera-a")
 
+    summary = build_global_workspace_summary(db, [], workspace_path=workspace)
+    [card] = summary["planning_overview"]["timeline_groups"]
+    assert (card["event_id"], card["status"], card["family_ids"]) == ("planned", "planned", [family_id])
+    assert summary["statistics"]["file_count"] == 1
+    assert summary["released_archive_groups"] == []
+    blocked = build_global_workspace_summary(db, [], excluded_family_ids_by_job={"j": {family_id}})
+    assert blocked["planning_overview"]["timeline_groups"] == []
+
     deleted = delete_planned_event(db, "j", "planned")
     assert deleted["released_family_count"] == 1
+    summary = build_global_workspace_summary(db, [], workspace_path=workspace)
+    assert summary["planning_overview"]["timeline_groups"] == []
+    assert summary["released_archive_groups"][0]["family_ids"] == [family_id]
 
     with database_connection(db) as connection:
         marker = connection.execute(
